@@ -121,6 +121,10 @@ internal readonly ref struct MediaSession
         if (state is not PlaybackState.Playing || GetNumber(line, "speed=") is not { } speed || GetNumber(line, "updated=") is not { } updated)
             return (long)position;
 
+        // YouTube says it is playing while it loads the media after a seek, but with a speed of zero.
+        if (speed == 0)
+            state = PlaybackState.Buffering;
+
         return (long)(position + Math.Max(0, uptimeMs - updated) * speed);
     }
 

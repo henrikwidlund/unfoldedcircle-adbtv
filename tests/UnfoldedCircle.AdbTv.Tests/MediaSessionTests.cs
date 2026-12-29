@@ -31,6 +31,12 @@ public class MediaSessionTests
         => await Assert.That(Parse(PausedOutput, "com.spotify.tv.android"))
             .IsEqualTo(("description=Title, Artist, Album", 279439, PlaybackState.Paused));
 
+    // YouTube after a seek, until it has loaded.
+    [Test]
+    public async Task PlayingWithoutSpeedIsBuffering()
+        => await Assert.That(Parse(Playing("PLAYING(3)", 256).Replace("speed=1.0", "speed=0.0", StringComparison.Ordinal), "com.example.player"))
+            .IsEqualTo(("description=Film, null, null", 161000, PlaybackState.Buffering));
+
     // Android 11 (Fire TV) prints the number only, Android 14 (Google TV Streamer) the name, too.
     [Test]
     [Arguments("PLAYING(3)")]

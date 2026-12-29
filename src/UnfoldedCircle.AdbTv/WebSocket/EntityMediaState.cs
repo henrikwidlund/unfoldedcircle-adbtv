@@ -28,7 +28,7 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
     /// <summary>After lifting the finger. Touching the slider again in the meantime continues choosing.</summary>
     public static readonly TimeSpan SeekDelay = TimeSpan.FromSeconds(1.5);
 
-    /// <summary>The app needs a moment to load. Until then it can still announce the old position.</summary>
+    /// <summary>For this long the app can still announce the old position. It ends early if the app announces the new one.</summary>
     private static readonly TimeSpan SeekHoldTime = TimeSpan.FromSeconds(4);
 
     /// <summary>
@@ -43,6 +43,9 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
     /// command and the last report were on their way, and both sides round to seconds. Three seconds cover that.
     /// </summary>
     private const int UnmovedToleranceSeconds = 3;
+
+    /// <summary>Apps don't always seek to the exact second.</summary>
+    private const int SeekToleranceSeconds = 3;
 
     /// <summary>
     /// Reported instead of one second more if the end is chosen, because there is nothing after it. The Remote moves the
@@ -118,7 +121,7 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
     {
         lock (_lock)
         {
-            if (packageName.Equals(_packageName, StringComparison.Ordinal) && session.Description.SequenceEqual(_description))
+            if (IsSameMedia(packageName, session))
             {
                 _pollsUntilDurationCheck--;
             }
@@ -127,19 +130,7 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
                 StartNewMedia(packageName, session.Description.ToString());
             }
 
-            _playback = session.State switch
-            {
-                PlaybackState.Paused => State.Paused,
-                PlaybackState.Buffering => State.Buffering,
-                _ => State.Playing
-            };
-            _position = (int)Math.Clamp(session.PositionMs / 1000, 0, int.MaxValue);
-            // The position is reported in seconds. While playing, the full second was reached a moment earlier.
-            if (_playback is State.Playing)
-                age += TimeSpan.FromMilliseconds(session.PositionMs % 1000);
-
-            _positionUpdatedAt = timeProvider.GetUtcNow() - age;
-            _positionTimestamp = timeProvider.GetTimestamp() - (long)(age.TotalSeconds * timeProvider.TimestampFrequency);
+            SetPosition(session, age);
             return _pollsUntilDurationCheck <= 0 || (_durationRetryPolls == 0 && _position > _duration);
         }
     }
@@ -175,13 +166,16 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
         {
             ReportedMedia media;
             var timestamp = timeProvider.GetTimestamp();
+            if (HasReachedTarget())
+                _lastSeek = null;
+
             if (_packageName is null || _duration == 0)
             {
                 media = new ReportedMedia(string.Empty, 0, 0, _playback, null);
             }
             else if (HoldsPosition && _reported is { } held)
             {
-                media = new ReportedMedia(_title, _duration, held.Position, _playback, null);
+                media = new ReportedMedia(_title, _duration, held.Position, _isChoosing ? _playback : WhileLoading(_playback), null);
             }
             else
             {
@@ -253,7 +247,9 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
                 return false;
 
             packageName = _packageName;
-            update = Report(reported with { Position = _target, PositionUpdatedAt = null }, timeProvider.GetTimestamp());
+            update = Report(
+                reported with { Position = _target, Playback = WhileLoading(reported.Playback), PositionUpdatedAt = null },
+                timeProvider.GetTimestamp());
             _shownBeforeReport = _target;
             _lastSeek = timeProvider.GetTimestamp();
             return true;
@@ -271,14 +267,67 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
         }
     }
 
-    /// <summary>Drops this choice if it is still waiting. Without an ID, drops any.</summary>
+    /// <summary>
+    /// Takes over the session while the app loads the new position. Returns <see langword="false"/> if there is nothing more
+    /// to wait for: the app plays or is paused there, another position was chosen, or other media started.
+    /// </summary>
+    /// <param name="update">What to send, or <see langword="null"/> if nothing changed.</param>
+    public bool IsLoading(int choiceId, string packageName, in MediaSession session, TimeSpan age, out MediaUpdate? update)
+    {
+        lock (_lock)
+        {
+            update = null;
+            if (choiceId != _choiceId || !IsSameMedia(packageName, session))
+                return false;
+
+            SetPosition(session, age);
+            update = GetUpdate(false);
+            return _playback is State.Buffering || HoldsPosition;
+        }
+    }
+
+    /// <summary>Drops this choice if it is still waiting. Without an ID, drops any, and ends waiting for the app to load.</summary>
     public void DropChoice(int? choiceId = null)
     {
         lock (_lock)
         {
-            if (choiceId is null || choiceId == _choiceId)
-                _isChoosing = false;
+            if (choiceId is null)
+                _choiceId++;
+            else if (choiceId != _choiceId)
+                return;
+
+            _isChoosing = false;
         }
+    }
+
+    /// <summary>
+    /// The Remote moves the position on while playing. The app still has to load the new one, which can take some seconds, so
+    /// the Remote would be ahead by that time.
+    /// </summary>
+    private static State WhileLoading(State playback) => playback is State.Playing ? State.Buffering : playback;
+
+    private bool HasReachedTarget() => !_isChoosing && _lastSeek is { } lastSeek
+        && _position >= _target - SeekToleranceSeconds
+        && _position <= _target + SeekToleranceSeconds + timeProvider.GetElapsedTime(lastSeek).TotalSeconds;
+
+    private bool IsSameMedia(string packageName, in MediaSession session)
+        => packageName.Equals(_packageName, StringComparison.Ordinal) && session.Description.SequenceEqual(_description);
+
+    private void SetPosition(in MediaSession session, TimeSpan age)
+    {
+        _playback = session.State switch
+        {
+            PlaybackState.Paused => State.Paused,
+            PlaybackState.Buffering => State.Buffering,
+            _ => State.Playing
+        };
+        _position = (int)Math.Clamp(session.PositionMs / 1000, 0, int.MaxValue);
+        // The position is reported in seconds. While playing, the full second was reached a moment earlier.
+        if (_playback is State.Playing)
+            age += TimeSpan.FromMilliseconds(session.PositionMs % 1000);
+
+        _positionUpdatedAt = timeProvider.GetUtcNow() - age;
+        _positionTimestamp = timeProvider.GetTimestamp() - (long)(age.TotalSeconds * timeProvider.TimestampFrequency);
     }
 
     private void StartNewMedia(string? packageName, string description)

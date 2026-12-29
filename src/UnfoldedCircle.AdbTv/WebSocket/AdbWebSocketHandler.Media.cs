@@ -20,6 +20,12 @@ namespace UnfoldedCircle.AdbTv.WebSocket;
 /// </summary>
 internal sealed partial class AdbWebSocketHandler
 {
+    /// <summary>After a seek, until the app has loaded. Follows an action of the user, so it doesn't depend on the polling interval.</summary>
+    private static readonly TimeSpan LoadingCheckInterval = TimeSpan.FromSeconds(1);
+
+    /// <summary>If loading takes longer, the next poll reports it.</summary>
+    private const int MaxLoadingChecks = 30;
+
     private readonly ConcurrentDictionary<string, EntityMediaState> _entityMediaStates = new(StringComparer.OrdinalIgnoreCase);
 
     private bool IsChoosingPosition(string entityId)
@@ -146,6 +152,42 @@ internal sealed partial class AdbWebSocketHandler
         return EntityCommandResult.Other;
     }
 
+    /// <summary>Until the next poll, the Remote would show the position where the app started, although it already plays.</summary>
+    private async Task ReportWhenLoadedAsync(
+        System.Net.WebSockets.WebSocket socket,
+        string wsId,
+        string entityId,
+        EntityMediaState state,
+        AdbTvClientHolder holder,
+        int choiceId,
+        string packageName,
+        CancellationToken cancellationToken)
+    {
+        for (var check = 0; check < MaxLoadingChecks; check++)
+        {
+            await Task.Delay(LoadingCheckInterval, cancellationToken);
+            await state.SendOrder.WaitAsync(cancellationToken);
+            try
+            {
+                var startTimestamp = Stopwatch.GetTimestamp();
+                var output = (await holder.Connection.ExecuteAsync(MediaSession.Command, cancellationToken)).Stdout;
+                if (!MediaSession.TryParse(output, packageName, out var session))
+                    return;
+
+                var isLoading = state.IsLoading(choiceId, packageName, session, Stopwatch.GetElapsedTime(startTimestamp), out var update);
+                if (update is { } changed)
+                    await SendMediaAsync(socket, wsId, entityId, PowerState.On, changed, cancellationToken);
+
+                if (!isLoading)
+                    return;
+            }
+            finally
+            {
+                state.SendOrder.Release();
+            }
+        }
+    }
+
     private async Task SeekAfterDelayAsync(
         System.Net.WebSockets.WebSocket socket,
         string wsId,
@@ -183,7 +225,10 @@ internal sealed partial class AdbWebSocketHandler
             _logger.SeekingMedia(entityId, packageName, target);
             var output = await ExecuteHelperAsync(
                 holder, string.Create(CultureInfo.InvariantCulture, $"uc.adbtv.MediaSession seek {packageName} {target * 1000L}"), cancellationToken);
-            state.SeekCompleted(output is not null && output.StartsWith("ok", StringComparison.Ordinal));
+            var isDone = output is not null && output.StartsWith("ok", StringComparison.Ordinal);
+            state.SeekCompleted(isDone);
+            if (isDone)
+                await ReportWhenLoadedAsync(socket, wsId, entityId, state, holder, choiceId, packageName, cancellationToken);
         }
         catch (OperationCanceledException)
         {

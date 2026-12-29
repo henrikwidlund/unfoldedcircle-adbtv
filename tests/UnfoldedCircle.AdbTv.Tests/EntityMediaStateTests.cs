@@ -26,19 +26,25 @@ public class EntityMediaStateTests
     /// <summary>One poll, as the handler does it.</summary>
     private MediaUpdate? Poll(double position, string state = "PLAYING(3)", string title = "Film", int duration = Duration, double age = 0)
     {
-        var output = $"""
-            package={Package}
-            state=PlaybackState [state={state}, position={(long)(position * 1000)}, buffered position=0, speed=0.0, updated=0, actions=256, error=null]
-            metadata: size=4, description={title}, null, null
-            """.Replace('[', '{').Replace(']', '}');
-        if (!MediaSession.TryParse(output, Package, out var session))
-            throw new InvalidOperationException("no session");
-
+        MediaSession.TryParse(Output(position, state, title, 1), Package, out var session);
         if (_state.SetSession(Package, session, TimeSpan.FromSeconds(age)))
             _state.SetDuration(duration, title);
 
         return _state.GetUpdate(false);
     }
+
+    private bool IsLoading(int id, double position, string state, out MediaUpdate? update, string title = "Film", int speed = 1)
+    {
+        MediaSession.TryParse(Output(position, state, title, speed), Package, out var session);
+        return _state.IsLoading(id, Package, session, TimeSpan.Zero, out update);
+    }
+
+    private static string Output(double position, string state, string title, int speed)
+        => $"""
+            package={Package}
+            state=PlaybackState [state={state}, position={(long)(position * 1000)}, buffered position=0, speed={speed}.0, updated=0, actions=256, error=null]
+            metadata: size=4, description={title}, null, null
+            """.Replace('[', '{').Replace(']', '}');
 
     private (int Id, MediaUpdate? Update) Choose(int position)
         => _state.TryChoose(position, out var id, out var update) ? (id, update) : throw new InvalidOperationException("nothing to seek in");
@@ -205,7 +211,6 @@ public class EntityMediaStateTests
         _state.SeekCompleted(true);
         _time.Advance(3.9);
         await Assert.That(Poll(103)).IsNull();
-        _time.Advance(0.2);
         await Assert.That(Poll(904)!.Value.Media.Position).IsEqualTo(904);
     }
 
@@ -214,8 +219,73 @@ public class EntityMediaStateTests
     {
         Poll(100);
         Take(Choose(900).Id);
-        var update = Poll(100, "BUFFERING(6)");
-        await Assert.That(update!.Value.Media).IsEqualTo(new ReportedMedia("Film", Duration, 900, State.Buffering, null));
+        var update = Poll(100, "PAUSED(2)");
+        await Assert.That(update!.Value.Media).IsEqualTo(new ReportedMedia("Film", Duration, 900, State.Paused, null));
+    }
+
+    [Test]
+    public async Task RemoteDoesNotCountWhileTheAppLoads()
+    {
+        Poll(100);
+        var id = Choose(900).Id;
+        _state.TryTakeChoice(id, out _, out var update);
+        await Assert.That(update.Media).IsEqualTo(new ReportedMedia("Film", Duration, 900, State.Buffering, null));
+        _state.SeekCompleted(true);
+
+        // The app has not noticed yet, then it loads. The Remote already shows that.
+        _time.Advance(1);
+        await Assert.That(IsLoading(id, 101, "PLAYING(3)", out var unchanged)).IsTrue();
+        await Assert.That(unchanged).IsNull();
+        _time.Advance(1);
+        await Assert.That(IsLoading(id, 900, "PLAYING(3)", out unchanged, speed: 0)).IsTrue();
+        await Assert.That(unchanged).IsNull();
+
+        // It has been playing for 0.4 seconds.
+        _time.Advance(1);
+        await Assert.That(IsLoading(id, 900.4, "PLAYING(3)", out var playing)).IsFalse();
+        await Assert.That(playing!.Value.Media)
+            .IsEqualTo(new ReportedMedia("Film", Duration, 900, State.Playing, _time.GetUtcNow() - TimeSpan.FromSeconds(0.4)));
+    }
+
+    [Test]
+    public async Task SeekingWhilePausedStaysPaused()
+    {
+        Poll(100, "PAUSED(2)");
+        var id = Choose(900).Id;
+        _state.TryTakeChoice(id, out _, out var update);
+        await Assert.That(update.Media.Playback).IsEqualTo(State.Paused);
+        _state.SeekCompleted(true);
+        await Assert.That(IsLoading(id, 900, "PAUSED(2)", out _)).IsFalse();
+    }
+
+    [Test]
+    public async Task AppThatEndsSomewhereElseIsShownAfterTheHoldTime()
+    {
+        Poll(100);
+        var id = Choose(900).Id;
+        Take(id);
+        _state.SeekCompleted(true);
+        await Assert.That(IsLoading(id, 890, "PLAYING(3)", out _)).IsTrue();
+        _time.Advance(4);
+        await Assert.That(IsLoading(id, 894, "PLAYING(3)", out var update)).IsFalse();
+        await Assert.That(update!.Value.Media.Position).IsEqualTo(894);
+    }
+
+    [Test]
+    public async Task WaitingForTheAppEndsWithTheNextChoiceOtherMediaOrUnsubscribing()
+    {
+        Poll(100);
+        var id = Choose(900).Id;
+        Take(id);
+        await Assert.That(IsLoading(id, 5, "PLAYING(3)", out var update, title: "Next film")).IsFalse();
+        await Assert.That(update).IsNull();
+        var next = Choose(1200).Id;
+        await Assert.That(IsLoading(id, 900, "PLAYING(3)", out update)).IsFalse();
+        await Assert.That(update).IsNull();
+        Take(next);
+        _state.DropChoice();
+        await Assert.That(IsLoading(next, 1200, "PLAYING(3)", out update)).IsFalse();
+        await Assert.That(update).IsNull();
     }
 
     [Test]
