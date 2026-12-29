@@ -168,6 +168,10 @@ internal sealed partial class AdbWebSocketHandler(
             return SelectFailedResult;
 
         var isPowerOff = option is DeviceOffName;
+        // The home key alone does not wake up every device.
+        if (!isPowerOff && await GetPowerState(holder, cancellationToken) != PowerState.On)
+            await ExecuteCommandAsync(holder, AdbTvConstants.Wakeup, CommandType.KeyEvent, isPowerOn: true, isPowerOff: false, isToggle: false, cancellationToken);
+
         await ExecuteCommandAsync(holder, isPowerOff ? AdbTvConstants.Sleep : AdbTvConstants.Home, CommandType.KeyEvent,
             isPowerOn: false, isPowerOff, isToggle: false, cancellationToken);
         _entityIdActiveAppMap[entityId.AsSpan().GetBaseIdentifier().ToString()] = option;
@@ -360,6 +364,13 @@ internal sealed partial class AdbWebSocketHandler(
         public int PollsSinceRefresh { get; set; }
         public int PollsSinceLabelAttempt { get; set; }
         public long? SelectedTimestamp { get; set; }
+
+        /// <summary>
+        /// A start takes a moment, and so does waking up. Until then the previous app is still in front and must not
+        /// replace the chosen one.
+        /// </summary>
+        public bool HoldsActiveApp => SelectedTimestamp is { } selected && Stopwatch.GetElapsedTime(selected) < ActiveAppHoldTime;
+
         public string? ReportedActiveApp { get; set; }
         public List<string>? ReportedOptions { get; set; }
         public HashSet<string>? HomePackages { get; set; }
@@ -450,7 +461,6 @@ internal sealed partial class AdbWebSocketHandler(
     private const string HomeScreenName = "Home";
     private const string DeviceOffName = "Off";
 
-    // A start takes a moment. Until then the previous app is still in front and must not replace the chosen one.
     private static readonly TimeSpan ActiveAppHoldTime = TimeSpan.FromSeconds(6);
 
     /// <summary>
@@ -479,7 +489,7 @@ internal sealed partial class AdbWebSocketHandler(
         CancellationToken cancellationToken)
     {
         var state = GetEntityAppState(baseEntityId);
-        if (state.SelectedTimestamp is { } selected && Stopwatch.GetElapsedTime(selected) < ActiveAppHoldTime)
+        if (state.HoldsActiveApp)
             return null;
 
         // Until the names are resolved the list holds package names, which are no use on the display.
@@ -1038,14 +1048,14 @@ internal sealed partial class AdbWebSocketHandler(
         List<string>? selectOptions = null;
         if (subscribedEntities.Any(static e => e.EntityType is EntityType.Select))
         {
+            var state = GetEntityAppState(baseEntityId);
             activeApp = power switch
             {
                 PowerState.On when holder is not null => await GetActiveAppNameAsync(holder, baseEntityId, foregroundPackage, cancellationToken),
-                PowerState.Off => DeviceOffName,
+                PowerState.Off when !state.HoldsActiveApp => DeviceOffName,
                 _ => null
             };
 
-            var state = GetEntityAppState(baseEntityId);
             var reportedActiveApp = state.ReportedActiveApp;
             if (activeApp is not null && !activeApp.Equals(reportedActiveApp, StringComparison.Ordinal))
             {
