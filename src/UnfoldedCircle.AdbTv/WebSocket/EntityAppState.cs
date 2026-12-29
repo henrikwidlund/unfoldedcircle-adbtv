@@ -9,9 +9,11 @@ namespace UnfoldedCircle.AdbTv.WebSocket;
 /// </summary>
 internal sealed class EntityAppState
 {
-    // Shown instead of an app name while the home screen is in front or the device sleeps. Selecting them goes there.
+    /// <summary>Shown instead of an app name while the home screen is in front. Selecting it goes there.</summary>
     public const string HomeScreenName = "Home Screen";
-    public const string DeviceOffName = "Off";
+
+    /// <summary>Shown while the device is off, like in other integrations. Not an option that can be selected.</summary>
+    public const string NoAppName = "--";
 
     /// <summary>
     /// An app needs a moment to come to the front, and waking up takes a few seconds. Six seconds were enough for both on a
@@ -21,7 +23,8 @@ internal sealed class EntityAppState
 
     private readonly Lock _optionsLock = new();
     private List<string>? _optionsApps;
-    private string? _optionsActiveApp;
+    private string? _optionsExtraApp;
+    private bool _activeAppCanStart;
     private long? _selectedTimestamp;
 
     public int PollsSinceRefresh { get; set; }
@@ -33,19 +36,30 @@ internal sealed class EntityAppState
     /// </summary>
     public bool HoldsActiveApp => _selectedTimestamp is { } selected && Stopwatch.GetElapsedTime(selected) < ActiveAppHoldTime;
 
-    /// <summary>The last known app in front, <see cref="HomeScreenName"/> or <see cref="DeviceOffName"/>.</summary>
-    public string? ActiveApp { get; set; }
+    /// <summary>
+    /// The last known app in front, <see cref="HomeScreenName"/> or <see cref="NoAppName"/>. This is the current option. It
+    /// does not have to be one of the options.
+    /// </summary>
+    public string? ActiveApp { get; private set; }
 
     /// <summary>The current options. <see langword="null"/> until the apps are known.</summary>
     public string[]? Options { get; private set; }
-
-    /// <summary>The option to send. The Remote can't match it with anything before it got the options.</summary>
-    public string? CurrentOption => Options is null ? null : ActiveApp;
 
     public HashSet<string>? HomePackages { get; set; }
 
     /// <summary>Names by package. If the lookup failed, the name is the package name.</summary>
     public ConcurrentDictionary<string, string> SystemAppNames { get; } = new(StringComparer.Ordinal);
+
+    /// <param name="name">Name of the app, <see cref="HomeScreenName"/> or <see cref="NoAppName"/>.</param>
+    /// <param name="canStart">Whether the app can be selected. Some system apps, such as an HDMI input, can only be shown.</param>
+    public void SetActiveApp(string name, bool canStart)
+    {
+        lock (_optionsLock)
+        {
+            ActiveApp = name;
+            _activeAppCanStart = canStart;
+        }
+    }
 
     public void HoldActiveApp() => _selectedTimestamp = Stopwatch.GetTimestamp();
 
@@ -63,8 +77,8 @@ internal sealed class EntityAppState
     }
 
     /// <summary>
-    /// Builds the options if the app list or the app in front changed since the last call. Returns <see langword="true"/>
-    /// if they are different from before and have to be sent.
+    /// Builds the options if the app list or the system app in front changed since the last call. Returns
+    /// <see langword="true"/> if they are different from before and have to be sent.
     /// </summary>
     /// <param name="apps">The current app list. A changed list is always a new instance.</param>
     public bool UpdateOptions(List<string> apps)
@@ -72,14 +86,16 @@ internal sealed class EntityAppState
         // The poll and the background lookup of the names can get here at the same time.
         lock (_optionsLock)
         {
-            var activeApp = ActiveApp;
-            if (ReferenceEquals(apps, _optionsApps) && string.Equals(activeApp, _optionsActiveApp, StringComparison.Ordinal))
+            var extraApp = _activeAppCanStart && ActiveApp is not (null or HomeScreenName or NoAppName) && !apps.Contains(ActiveApp)
+                ? ActiveApp
+                : null;
+            if (ReferenceEquals(apps, _optionsApps) && string.Equals(extraApp, _optionsExtraApp, StringComparison.Ordinal))
                 return false;
 
             _optionsApps = apps;
-            _optionsActiveApp = activeApp;
-            var options = GetSelectOptions(apps, activeApp);
-            // Usually only the app in front changed, from one listed app to another.
+            _optionsExtraApp = extraApp;
+            string[] options = extraApp is null ? [.. apps, HomeScreenName] : [.. apps, extraApp, HomeScreenName];
+            // A new list can have the same names as before.
             if (Options is { } currentOptions && currentOptions.AsSpan().SequenceEqual(options))
                 return false;
 
@@ -87,13 +103,4 @@ internal sealed class EntityAppState
             return true;
         }
     }
-
-    /// <summary>
-    /// The installed apps, <see cref="HomeScreenName"/> and <see cref="DeviceOffName"/>. The current option has to be one
-    /// of the options, so a system app is added while it is in front.
-    /// </summary>
-    public static string[] GetSelectOptions(List<string> apps, string? activeApp)
-        => activeApp is null or HomeScreenName or DeviceOffName || apps.Contains(activeApp)
-            ? [.. apps, HomeScreenName, DeviceOffName]
-            : [.. apps, activeApp, HomeScreenName, DeviceOffName];
 }

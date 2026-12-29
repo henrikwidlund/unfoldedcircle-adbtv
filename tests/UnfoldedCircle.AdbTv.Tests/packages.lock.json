@@ -141,16 +141,16 @@
       },
       "Theodicean.UnfoldedCircle.Models": {
         "type": "Transitive",
-        "resolved": "0.0.21",
-        "contentHash": "lUWe8JgIaNpRb1B71rN40THfmuQirZe3idzss77Uhu8tss3U7ewpm+NnYE4xBdAL0kO8sKmhW1L/q3vkLgN2RQ=="
+        "resolved": "0.0.22",
+        "contentHash": "sMd+VN4n/vK3BFwd83Pn6ArfaziEHA/f8BW7pMXg3C1vLxi6/SwyraPBchurgTD0CpsQk5jz5oXHnwhTkz0MtA=="
       },
       "Theodicean.UnfoldedCircle.Server": {
         "type": "Transitive",
-        "resolved": "0.0.21",
-        "contentHash": "bUZCnhccYaV/Dw4UnB8o6LDvrc6rHu6WZq3JzFEphh+RiFqXtKzF9yNYa75doMAn8lgTEgfa43SZopRe6f2rzg==",
+        "resolved": "0.0.22",
+        "contentHash": "dHAXBNy45sJf+5hf/kstAY5j+jH4ZfffKhpsClJPgEZYb6wRr6GIpfK4iTZSYRT2IAZ+/jsM6kyq7MH/k5Itww==",
         "dependencies": {
           "Theodicean.Makaretu.Dns.Multicast": "0.0.25",
-          "Theodicean.UnfoldedCircle.Models": "0.0.21"
+          "Theodicean.UnfoldedCircle.Models": "0.0.22"
         }
       },
       "TUnit.Assertions": {
@@ -180,7 +180,7 @@
           "Microsoft.DotNet.ILCompiler": "[11.0.1, )",
           "NetEscapades.EnumGenerators": "[1.0.0-beta21, )",
           "Theodicean.SharpAdb": "[0.0.11, )",
-          "Theodicean.UnfoldedCircle.Server": "[0.0.21, )"
+          "Theodicean.UnfoldedCircle.Server": "[0.0.22, )"
         }
       }
     }

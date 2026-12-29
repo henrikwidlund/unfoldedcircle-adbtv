@@ -242,6 +242,29 @@ internal sealed partial class AdbWebSocketHandler
         }
     };
 
+    /// <summary>Seeking and the media information need the helper. Without it, the Remote would show a slider that does nothing.</summary>
+    private static readonly HashSet<MediaPlayerEntityFeature> MediaPlayerFeatures =
+    [
+        MediaPlayerEntityFeature.OnOff,
+        MediaPlayerEntityFeature.Toggle,
+        MediaPlayerEntityFeature.VolumeUpDown,
+        MediaPlayerEntityFeature.MuteToggle,
+        MediaPlayerEntityFeature.Dpad,
+        MediaPlayerEntityFeature.Numpad,
+        MediaPlayerEntityFeature.Home,
+        MediaPlayerEntityFeature.Info,
+        MediaPlayerEntityFeature.SelectSource,
+        MediaPlayerEntityFeature.Settings,
+        .. AppNamesHelper.IsAvailable
+            ? [
+                MediaPlayerEntityFeature.Seek,
+                MediaPlayerEntityFeature.MediaDuration,
+                MediaPlayerEntityFeature.MediaPosition,
+                MediaPlayerEntityFeature.MediaTitle
+            ]
+            : Array.Empty<MediaPlayerEntityFeature>()
+    ];
+
     private static IEnumerable<AvailableEntity> GetAvailableEntities(
         List<AdbConfigurationItem>? entities)
     {
@@ -271,23 +294,7 @@ internal sealed partial class AdbWebSocketHandler
                 EntityId = adbConfigurationItem.EntityId.GetIdentifier(EntityType.MediaPlayer),
                 EntityType = EntityType.MediaPlayer,
                 Name = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["en"] = adbConfigurationItem.EntityName },
-                Features =
-                [
-                    MediaPlayerEntityFeature.OnOff,
-                    MediaPlayerEntityFeature.Toggle,
-                    MediaPlayerEntityFeature.VolumeUpDown,
-                    MediaPlayerEntityFeature.MuteToggle,
-                    MediaPlayerEntityFeature.Dpad,
-                    MediaPlayerEntityFeature.Numpad,
-                    MediaPlayerEntityFeature.Home,
-                    MediaPlayerEntityFeature.Info,
-                    MediaPlayerEntityFeature.SelectSource,
-                    MediaPlayerEntityFeature.Seek,
-                    MediaPlayerEntityFeature.MediaDuration,
-                    MediaPlayerEntityFeature.MediaPosition,
-                    MediaPlayerEntityFeature.MediaTitle,
-                    MediaPlayerEntityFeature.Settings
-                ],
+                Features = MediaPlayerFeatures,
                 Options = new Dictionary<string, ISet<string>>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["simple_commands"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

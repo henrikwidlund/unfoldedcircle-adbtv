@@ -12,11 +12,16 @@ internal static class AndroidOutputParser
     /// </summary>
     public const string ForegroundActivityCommand = "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:'";
 
-    /// <summary><c>-3</c> lists third-party apps only. With the system apps, the list would have hundreds of entries nobody can start.</summary>
-    public const string InstalledPackagesCommand = "pm list packages -3";
+    private const string QueryActivitiesCommand = "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.";
 
-    public const string HomeScreensCommand =
-        "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME";
+    /// <summary>
+    /// Third-party packages first, then everything that has an entry in a launcher. TV apps often only have the one for TV
+    /// launchers. In one command, so it stays one round trip.
+    /// </summary>
+    public const string PackagesCommand =
+        $"pm list packages -3; {QueryActivitiesCommand}LAUNCHER; {QueryActivitiesCommand}LEANBACK_LAUNCHER";
+
+    public const string HomeScreensCommand = $"{QueryActivitiesCommand}HOME";
 
     private const string PackagePrefix = "package:";
 
@@ -63,18 +68,37 @@ internal static class AndroidOutputParser
         return packageNames;
     }
 
-    public static List<string> ParseInstalledPackages(ReadOnlySpan<char> output)
+    /// <summary>
+    /// Third-party apps without the ones that can't be started, for example overlays, and all packages that can be started.
+    /// </summary>
+    public static (List<string> Apps, HashSet<string> Startable) ParsePackages(ReadOnlySpan<char> output)
     {
         // package:com.example.app
-        var packageNames = new List<string>();
+        // Then two lines for each activity, see ParseHomePackages:
+        //   com.example.app/.MainActivity
+        var apps = new List<string>();
+        var startable = new HashSet<string>(StringComparer.Ordinal);
+        var startableLookup = startable.GetAlternateLookup<ReadOnlySpan<char>>();
         foreach (var outputLine in output.EnumerateLines())
         {
             var line = outputLine.Trim();
-            if (line.StartsWith(PackagePrefix, StringComparison.Ordinal) && LooksLikePackageName(line[PackagePrefix.Length..]))
-                packageNames.Add(line[PackagePrefix.Length..].ToString());
+            if (line.StartsWith(PackagePrefix, StringComparison.Ordinal))
+            {
+                if (LooksLikePackageName(line[PackagePrefix.Length..]))
+                    apps.Add(line[PackagePrefix.Length..].ToString());
+            }
+            else if (TryGetComponentPackage(line, out var packageName))
+            {
+                startableLookup.Add(packageName);
+            }
         }
 
-        return packageNames;
+        // Every device has apps that can be started. Without any, the query failed, and a list with too many apps is better
+        // than an empty one.
+        if (startable.Count > 0)
+            apps.RemoveAll(packageName => !startable.Contains(packageName));
+
+        return (apps, startable);
     }
 
     /// <summary>Names by package, as printed by the helper. An app without a name gets its package name.</summary>

@@ -2,11 +2,21 @@ using System.Globalization;
 
 namespace UnfoldedCircle.AdbTv.WebSocket;
 
-/// <summary>What an app announces to Android about the media it plays.</summary>
-/// <param name="PackageName">Package of the app.</param>
-/// <param name="Description">Title and more in one line. Only used to notice new media.</param>
-/// <param name="PositionMs">Position at the time of the query, in milliseconds.</param>
-internal sealed record MediaSession(string PackageName, string Description, long PositionMs)
+/// <summary>The states of android.media.session.PlaybackState with a position to show. The others are stopped, failed or connecting.</summary>
+internal enum PlaybackState
+{
+    Paused = 2,
+    Playing = 3,
+    FastForwarding = 4,
+    Rewinding = 5,
+    Buffering = 6
+}
+
+/// <summary>
+/// What an app announces to Android about the media it plays. Points into the answer of the device, so nothing is copied
+/// while the media stays the same.
+/// </summary>
+internal readonly ref struct MediaSession
 {
     /// <summary>
     /// The state only has the position of the last change and the time of it. The uptime uses the same clock, so the
@@ -14,32 +24,33 @@ internal sealed record MediaSession(string PackageName, string Description, long
     /// </summary>
     public const string Command = "cat /proc/uptime; dumpsys media_session | grep -E '^ +(package=|state=PlaybackState|metadata:)'";
 
-    /// <summary>The states of android.media.session.PlaybackState with a position to show. The others are stopped, failed or connecting.</summary>
-    private enum PlaybackState
-    {
-        Paused = 2,
-        Playing = 3,
-        FastForwarding = 4,
-        Rewinding = 5,
-        Buffering = 6
-    }
-
     /// <summary>ACTION_SEEK_TO of android.media.session.PlaybackState. Live TV, for example, does not have it.</summary>
     private const long ActionSeekTo = 1 << 8;
 
+    /// <summary>Title and more in one line. Only used to notice new media.</summary>
+    public ReadOnlySpan<char> Description { get; private init; }
+
+    /// <summary>Position at the time of the query, in milliseconds.</summary>
+    public long PositionMs { get; private init; }
+
+    public PlaybackState State { get; private init; }
+
     /// <summary>
-    /// First session of the app that can seek, or <see langword="null"/>. That is normal: most apps only have a session
-    /// while they play something.
+    /// Finds the first session of the app that can seek. None is normal: most apps only have a session while they play
+    /// something.
     /// </summary>
-    public static MediaSession? Parse(ReadOnlySpan<char> output, string packageName)
+    public static bool TryParse(ReadOnlySpan<char> output, ReadOnlySpan<char> packageName, out MediaSession session)
     {
         // 499253.43 1806443.63
         //       package=com.spotify.tv.android
         //       state=PlaybackState {state=PAUSED(2), position=279439, buffered position=0, speed=0.0, updated=482029095, actions=241660, ...
         //       metadata: size=24, description=Title, Artist, Album
+        // Android 11 prints the number of the state only: {state=2, position=...
+        session = default;
         long uptimeMs = 0;
         var isRequestedPackage = false;
         long? positionMs = null;
+        PlaybackState state = default;
         foreach (var outputLine in output.EnumerateLines())
         {
             var line = outputLine.Trim();
@@ -53,16 +64,22 @@ internal sealed record MediaSession(string PackageName, string Description, long
             }
             else if (isRequestedPackage && line.StartsWith("state=PlaybackState", StringComparison.Ordinal))
             {
-                positionMs = GetSeekablePosition(line, uptimeMs);
+                positionMs = GetSeekablePosition(line, uptimeMs, out state);
             }
             else if (positionMs is { } position && line.StartsWith("metadata:", StringComparison.Ordinal))
             {
                 var descriptionIndex = line.IndexOf("description=", StringComparison.Ordinal);
-                return new MediaSession(packageName, descriptionIndex < 0 ? string.Empty : line[descriptionIndex..].ToString(), position);
+                session = new MediaSession
+                {
+                    Description = descriptionIndex < 0 ? default : line[descriptionIndex..],
+                    PositionMs = position,
+                    State = state
+                };
+                return true;
             }
         }
 
-        return null;
+        return false;
     }
 
     /// <summary>Duration in seconds and title, as printed by the helper. An empty answer is normal: the app announces no duration.</summary>
@@ -92,15 +109,12 @@ internal sealed record MediaSession(string PackageName, string Description, long
     }
 
     /// <summary>Current position in milliseconds, or <see langword="null"/> if there is nothing to seek in.</summary>
-    private static long? GetSeekablePosition(ReadOnlySpan<char> line, long uptimeMs)
+    private static long? GetSeekablePosition(ReadOnlySpan<char> line, long uptimeMs, out PlaybackState state)
     {
-        if (GetNumber(line, "{state=", '(', ')') is not { } stateNumber
+        state = GetState(line);
+        if (state is not (PlaybackState.Paused or PlaybackState.Playing or PlaybackState.FastForwarding or PlaybackState.Rewinding or PlaybackState.Buffering)
             || GetNumber(line, "actions=") is not { } actions || ((long)actions & ActionSeekTo) == 0
             || GetNumber(line, " position=") is not { } position)
-            return null;
-
-        var state = (PlaybackState)(int)stateNumber;
-        if (state is not (PlaybackState.Paused or PlaybackState.Playing or PlaybackState.FastForwarding or PlaybackState.Rewinding or PlaybackState.Buffering))
             return null;
 
         // Only while playing, the position moves on with the clock.
@@ -110,14 +124,29 @@ internal sealed record MediaSession(string PackageName, string Description, long
         return (long)(position + Math.Max(0, uptimeMs - updated) * speed);
     }
 
-    private static double? GetNumber(ReadOnlySpan<char> line, ReadOnlySpan<char> name, char start = '=', char end = ',')
+    /// <summary><c>{state=3,</c> on Android 11 (Fire TV), <c>{state=PLAYING(3),</c> on Android 14. Zero, which stands for no state, if it is neither.</summary>
+    private static PlaybackState GetState(ReadOnlySpan<char> line)
+    {
+        var value = GetValue(line, "{state=");
+        var bracketIndex = value.IndexOf('(');
+        if (bracketIndex >= 0)
+            value = value[(bracketIndex + 1)..].TrimEnd(')');
+
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) ? (PlaybackState)number : default;
+    }
+
+    private static double? GetNumber(ReadOnlySpan<char> line, ReadOnlySpan<char> name)
+        => double.TryParse(GetValue(line, name), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
+
+    /// <summary>The text between the name and the next comma. Empty if there is none.</summary>
+    private static ReadOnlySpan<char> GetValue(ReadOnlySpan<char> line, ReadOnlySpan<char> name)
     {
         var index = line.IndexOf(name, StringComparison.Ordinal);
         if (index < 0)
-            return null;
+            return default;
 
-        var value = start == '=' ? line[(index + name.Length)..] : line[index..][(line[index..].IndexOf(start) + 1)..];
-        var endIndex = value.IndexOf(end);
-        return endIndex > 0 && double.TryParse(value[..endIndex], NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
+        var value = line[(index + name.Length)..];
+        var endIndex = value.IndexOf(',');
+        return endIndex > 0 ? value[..endIndex] : default;
     }
 }
