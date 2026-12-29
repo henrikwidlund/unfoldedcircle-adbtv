@@ -823,7 +823,8 @@ internal sealed partial class AdbWebSocketHandler(
     }
 
     protected override async ValueTask<bool> IsEntityReachableAsync(string wsId, string entityId, CancellationToken cancellationToken)
-        => await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken) is not null;
+        // Asked before every command. While a position is being chosen, the first one has just checked the device.
+        => IsChoosingPosition(entityId) || await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken) is not null;
 
     protected override async ValueTask<EntityCommandResult> OnMediaPlayerCommandAsync(System.Net.WebSockets.WebSocket socket,
         MediaPlayerEntityCommandMsgData<AdbMediaPlayerCommandId> payload,
@@ -831,16 +832,17 @@ internal sealed partial class AdbWebSocketHandler(
         CancellationTokenWrapper cancellationTokenWrapper,
         CancellationToken commandCancellationToken)
     {
-        var adbTvClientHolder = await TryGetAdbTvClientHolderAsync(wsId, payload.MsgData.EntityId, false, commandCancellationToken);
-        if (adbTvClientHolder is null)
-            return EntityCommandResult.Failure;
-
+        // Before getting the client, which talks to the device: many positions arrive while choosing, only the last one counts.
         if (payload.MsgData.CommandId == AdbMediaPlayerCommandId.Seek)
         {
             return payload.MsgData.Params?.MediaPosition is { } mediaPosition
                 ? await SeekAsync(socket, wsId, payload.MsgData.EntityId, (int)mediaPosition, cancellationTokenWrapper.RequestAborted)
                 : EntityCommandResult.Failure;
         }
+
+        var adbTvClientHolder = await TryGetAdbTvClientHolderAsync(wsId, payload.MsgData.EntityId, false, commandCancellationToken);
+        if (adbTvClientHolder is null)
+            return EntityCommandResult.Failure;
 
         (string command, CommandType commandType) = GetMappedCommand(payload.MsgData.CommandId, adbTvClientHolder.ClientKey.Manufacturer, payload.MsgData.Params?.Source);
         if (commandType == CommandType.App)

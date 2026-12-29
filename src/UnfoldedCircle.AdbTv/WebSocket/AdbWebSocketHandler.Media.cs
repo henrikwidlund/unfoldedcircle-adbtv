@@ -85,6 +85,15 @@ internal sealed partial class AdbWebSocketHandler
         }
     }
 
+    private bool IsChoosingPosition(string entityId)
+    {
+        if (!_mediaTrackers.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(entityId.AsSpan().GetBaseIdentifier(), out var tracker))
+            return false;
+
+        lock (tracker.Lock)
+            return tracker.PendingSeek is not null;
+    }
+
     private void ForgetMedia(ReadOnlySpan<char> baseEntityId)
     {
         if (!_mediaTrackers.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseEntityId, out var tracker))
