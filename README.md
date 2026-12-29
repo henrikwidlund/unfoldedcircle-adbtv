@@ -72,7 +72,7 @@ Select an option to start the app on the device.
 The Media Player entity reports title, duration and position of the app in front and supports seeking. To use the touch slider of the Remote 3, add the Media Player entity to an activity and select it as the target of the touch slider.
 
 - The information is taken from the media session of the app. It works with every app that announces a duration there, for example YouTube. Without a duration, as with Prime Video or live TV, the touch slider does nothing.
-- The app seeks once, two seconds after the finger is lifted. Touching the slider again before that continues choosing.
+- The app seeks once, 1.5 seconds after the finger is lifted. Touching the slider again before that continues choosing.
 
 ### Additional commands
 

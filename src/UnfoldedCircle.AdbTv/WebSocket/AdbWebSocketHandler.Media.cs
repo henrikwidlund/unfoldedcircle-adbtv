@@ -21,7 +21,7 @@ namespace UnfoldedCircle.AdbTv.WebSocket;
 internal sealed partial class AdbWebSocketHandler
 {
     /// <summary>After lifting the finger. Touching the slider again in the meantime continues choosing.</summary>
-    private static readonly TimeSpan SeekDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan SeekDelay = TimeSpan.FromSeconds(1.5);
 
     /// <summary>The app needs a moment to load. Until then it can still announce the old position.</summary>
     private static readonly TimeSpan SeekHoldTime = TimeSpan.FromSeconds(4);
