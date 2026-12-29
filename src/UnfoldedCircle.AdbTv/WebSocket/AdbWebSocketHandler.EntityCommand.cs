@@ -68,7 +68,7 @@ internal sealed partial class AdbWebSocketHandler
                     CommandType.Raw),
                 _ when AppNames.AppNamesMap.TryGetValue(command, out var appName) => (appName, CommandType.App),
                 _ when TryExtractPackageName(command, out _) is { IsEmpty: false } => (command, CommandType.App),
-                _ when LooksLikePackageName(command) => (command, CommandType.App),
+                _ when AndroidOutputParser.LooksLikePackageName(command) => (command, CommandType.App),
                 _ => (command, CommandType.Unknown)
             };
         }
