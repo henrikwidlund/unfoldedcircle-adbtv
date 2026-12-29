@@ -1077,7 +1077,7 @@ internal sealed partial class AdbWebSocketHandler(
                         wsId, cancellationToken);
                     break;
                 case EntityType.Select:
-                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, selectOptions, activeApp, powerChanged, cancellationToken);
+                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, selectOptions, activeApp is not null, powerChanged, cancellationToken);
                     break;
             }
         }
@@ -1130,7 +1130,7 @@ internal sealed partial class AdbWebSocketHandler(
                         await EmitMediaPlayerDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, resolvedApps, false, true, cancellationToken);
                         break;
                     case EntityType.Select:
-                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, selectOptions, null, false, cancellationToken);
+                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, selectOptions, false, false, cancellationToken);
                         break;
                 }
             }
@@ -1175,17 +1175,18 @@ internal sealed partial class AdbWebSocketHandler(
         string entityId,
         PowerState power,
         List<string>? options,
-        string? activeApp,
+        bool activeAppChanged,
         bool powerChanged,
         CancellationToken cancellationToken)
     {
-        if (!powerChanged && options is null && activeApp is null)
+        if (!powerChanged && options is null && !activeAppChanged)
             return Task.CompletedTask;
 
         var attrs = new SelectStateChangedEventMessageDataAttributes
         {
             State = powerChanged ? MapSelect(power) : null,
-            CurrentOption = activeApp,
+            // Always sent, an empty value would clear it on the Remote.
+            CurrentOption = GetEntityAppState(entityId.AsSpan().GetBaseIdentifier().ToString()).ReportedActiveApp,
             Options = options is null ? null : [.. options]
         };
 
