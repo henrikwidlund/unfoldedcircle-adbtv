@@ -3,10 +3,12 @@ using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 using Microsoft.Extensions.Options;
 
+using Theodicean.SharpAdb;
 using Theodicean.SharpAdb.Pairing;
 using Theodicean.SharpAdb.Services;
 
@@ -131,8 +133,9 @@ internal sealed partial class AdbWebSocketHandler(
     private void RememberSelectedApp(string entityId, string displayName)
     {
         var baseEntityId = entityId.AsSpan().GetBaseIdentifier().ToString();
-        _appSelectedTimestamps[baseEntityId] = Stopwatch.GetTimestamp();
-        _reportedActiveApps[baseEntityId] = displayName;
+        var state = GetEntityAppState(baseEntityId);
+        state.SelectedTimestamp = Stopwatch.GetTimestamp();
+        state.ReportedActiveApp = displayName;
     }
 
     protected override async ValueTask<SelectCommandResult> OnSelectOptionCommandAsync(System.Net.WebSockets.WebSocket socket,
@@ -142,7 +145,11 @@ internal sealed partial class AdbWebSocketHandler(
         CancellationTokenWrapper cancellationTokenWrapper,
         CancellationToken commandCancellationToken)
     {
-        var app = await ResolveAppIdentifierAsync(wsId, payload.MsgData.EntityId, option, commandCancellationToken);
+        if (option is HomeScreenName or DeviceOffName)
+            return await SelectHomeOrOffAsync(wsId, payload.MsgData.EntityId, option, commandCancellationToken);
+
+        var app = FindSystemApp(payload.MsgData.EntityId, option)
+            ?? await ResolveAppIdentifierAsync(wsId, payload.MsgData.EntityId, option, commandCancellationToken);
         if (app is not null && await StartApp(wsId, payload.MsgData.EntityId, app.PackageName, cancellationTokenWrapper.RequestAborted))
         {
             var alternateLookup = _entityIdActiveAppMap.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -152,6 +159,36 @@ internal sealed partial class AdbWebSocketHandler(
         }
 
         return SelectFailedResult;
+    }
+
+    private async ValueTask<SelectCommandResult> SelectHomeOrOffAsync(string wsId, string entityId, string option, CancellationToken cancellationToken)
+    {
+        var holder = await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken);
+        if (holder is null)
+            return SelectFailedResult;
+
+        var isPowerOff = option is DeviceOffName;
+        await ExecuteCommandAsync(holder, isPowerOff ? AdbTvConstants.Sleep : AdbTvConstants.Home, CommandType.KeyEvent,
+            isPowerOn: false, isPowerOff, isToggle: false, cancellationToken);
+        _entityIdActiveAppMap[entityId.AsSpan().GetBaseIdentifier().ToString()] = option;
+        RememberSelectedApp(entityId, option);
+        return new SelectSucceeded(option);
+    }
+
+    /// <summary>A system app is only an option while it is in front, see <see cref="GetSelectOptions"/>.</summary>
+    private AppReference? FindSystemApp(string entityId, string option)
+    {
+        var baseEntityId = entityId.AsSpan().GetBaseIdentifier().ToString();
+        if (_entityIdAppsMap.TryGetValue(baseEntityId, out var apps) && apps.Contains(option))
+            return null;
+
+        foreach (var (packageName, name) in GetEntityAppState(baseEntityId).SystemAppNames)
+        {
+            if (name.Equals(option, StringComparison.Ordinal))
+                return new AppReference(name, packageName, name);
+        }
+
+        return null;
     }
 
     private async ValueTask<bool> StartApp(string wsId, string entityId, string packageName, CancellationToken cancellationToken)
@@ -311,15 +348,39 @@ internal sealed partial class AdbWebSocketHandler(
     private readonly Lock _appFetchLock = new();
 
     // Installed apps change rarely, and listing packages is one cheap exec. Names are only resolved on a change.
-    private static readonly TimeSpan AppRefreshInterval = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan AppLabelRetryInterval = TimeSpan.FromMinutes(5);
-    private readonly ConcurrentDictionary<string, AppRefreshState> _appRefreshStates = new(StringComparer.OrdinalIgnoreCase);
+    // Counted in polls, so the load on the device follows the polling interval.
+    private const int AppRefreshPolls = 6;
+    private const int AppLabelRetryPolls = 60;
 
-    private sealed class AppRefreshState
+    private readonly ConcurrentDictionary<string, EntityAppState> _entityAppStates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Everything the polling loop remembers about the apps of one device. Dropped as a whole on unsubscribe.</summary>
+    private sealed class EntityAppState
     {
-        public long LastCheck { get; set; } = Stopwatch.GetTimestamp();
-        public long LastLabelAttempt { get; set; } = Stopwatch.GetTimestamp();
+        public int PollsSinceRefresh { get; set; }
+        public int PollsSinceLabelAttempt { get; set; }
+        public long? SelectedTimestamp { get; set; }
+        public string? ReportedActiveApp { get; set; }
+        public List<string>? ReportedOptions { get; set; }
+        public HashSet<string>? HomePackages { get; set; }
+
+        /// <summary>Names by package. If the lookup failed, the name is the package name.</summary>
+        public ConcurrentDictionary<string, string> SystemAppNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The next poll asks the device again for the home screens and for names that could not be read.</summary>
+        public void ForgetUncertain()
+        {
+            HomePackages = null;
+            foreach (var (packageName, name) in SystemAppNames)
+            {
+                if (name.Equals(packageName, StringComparison.OrdinalIgnoreCase))
+                    SystemAppNames.TryRemove(packageName, out _);
+            }
+        }
     }
+
+    private EntityAppState GetEntityAppState(string baseEntityId)
+        => _entityAppStates.GetOrAdd(baseEntityId, static _ => new EntityAppState());
 
     /// <summary>
     /// Compares the packages on the device with the cached list, so apps that were installed or removed after the
@@ -335,11 +396,23 @@ internal sealed partial class AdbWebSocketHandler(
         if (_appLabelResolutionTasks.TryGetValue(baseEntityId, out var firstPass) && !firstPass.IsCompleted)
             return;
 
-        var state = _appRefreshStates.GetOrAdd(baseEntityId, static _ => new AppRefreshState());
-        if (Stopwatch.GetElapsedTime(state.LastCheck) < AppRefreshInterval)
+        var state = GetEntityAppState(baseEntityId);
+        state.PollsSinceLabelAttempt++;
+        if (++state.PollsSinceRefresh < AppRefreshPolls)
             return;
 
-        state.LastCheck = Stopwatch.GetTimestamp();
+        state.PollsSinceRefresh = 0;
+        // Every device has a home screen, so an empty answer was a hiccup.
+        if (state.HomePackages is { Count: 0 })
+            state.HomePackages = null;
+
+        var retryLabels = state.PollsSinceLabelAttempt >= AppLabelRetryPolls;
+        if (retryLabels)
+        {
+            state.PollsSinceLabelAttempt = 0;
+            state.ForgetUncertain();
+        }
+
         var packageNames = await GetInstalledPackagesAsync(holder, cancellationToken);
         // An empty answer is a hiccup of the package manager far more often than a device without any app.
         if (packageNames.Count == 0)
@@ -349,10 +422,14 @@ internal sealed partial class AdbWebSocketHandler(
             .ToDictionary(static app => app.PackageName, StringComparer.OrdinalIgnoreCase);
         var changed = known.Count != packageNames.Count || !packageNames.TrueForAll(known.ContainsKey);
         var unnamed = known.Values.Any(static app => app.DisplayName.Equals(app.PackageName, StringComparison.OrdinalIgnoreCase));
-        if (!changed && (!unnamed || Stopwatch.GetElapsedTime(state.LastLabelAttempt) < AppLabelRetryInterval))
+        if (!changed && !(unnamed && retryLabels))
             return;
 
-        state.LastLabelAttempt = Stopwatch.GetTimestamp();
+        // A new app can be a home screen, too.
+        if (changed)
+            state.HomePackages = null;
+
+        state.PollsSinceLabelAttempt = 0;
         var labels = await GetAppLabelsAsync(holder, packageNames, cancellationToken);
         var apps = packageNames.ConvertAll(packageName =>
         {
@@ -369,16 +446,27 @@ internal sealed partial class AdbWebSocketHandler(
         _logger.AppListRefreshed(baseEntityId, known.Count, apps.Count);
     }
 
-    // Shown instead of an app name while the home screen is in front or the device sleeps.
+    // Shown instead of an app name while the home screen is in front or the device sleeps. Selecting them goes there.
     private const string HomeScreenName = "Home";
     private const string DeviceOffName = "Off";
 
     // A start takes a moment. Until then the previous app is still in front and must not replace the chosen one.
     private static readonly TimeSpan ActiveAppHoldTime = TimeSpan.FromSeconds(6);
-    private readonly ConcurrentDictionary<string, long> _appSelectedTimestamps = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _reportedActiveApps = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, HashSet<string>> _homePackages = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _systemAppNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The installed apps, "Home" and "Off". The current option has to be one of the options, so a system app is added
+    /// while it is in front.
+    /// </summary>
+    private static List<string> GetSelectOptions(List<string>? apps, string? activeApp)
+    {
+        var options = new List<string>(apps ?? []);
+        if (activeApp is not (null or HomeScreenName or DeviceOffName) && !options.Contains(activeApp))
+            options.Add(activeApp);
+
+        options.Add(HomeScreenName);
+        options.Add(DeviceOffName);
+        return options;
+    }
 
     /// <summary>
     /// Name of the app in front, however it was started. Returns <see langword="null"/> if it is not known right now,
@@ -390,7 +478,8 @@ internal sealed partial class AdbWebSocketHandler(
         string? packageName,
         CancellationToken cancellationToken)
     {
-        if (_appSelectedTimestamps.TryGetValue(baseEntityId, out var selected) && Stopwatch.GetElapsedTime(selected) < ActiveAppHoldTime)
+        var state = GetEntityAppState(baseEntityId);
+        if (state.SelectedTimestamp is { } selected && Stopwatch.GetElapsedTime(selected) < ActiveAppHoldTime)
             return null;
 
         // Until the names are resolved the list holds package names, which are no use on the display.
@@ -400,12 +489,10 @@ internal sealed partial class AdbWebSocketHandler(
         if (packageName is null)
             return null;
 
-        if (!_homePackages.TryGetValue(baseEntityId, out var homePackages))
+        if (state.HomePackages is not { } homePackages)
         {
             homePackages = await GetHomePackagesAsync(holder, cancellationToken);
-            // An empty answer is not kept, the next pass asks again.
-            if (homePackages.Count > 0)
-                _homePackages[baseEntityId] = homePackages;
+            state.HomePackages = homePackages;
         }
 
         if (homePackages.Contains(packageName))
@@ -415,14 +502,13 @@ internal sealed partial class AdbWebSocketHandler(
             return app.DisplayName;
 
         // Settings, the store and other system apps are not part of the list, but they can be in front.
-        if (_systemAppNames.TryGetValue(packageName, out var systemAppName))
+        if (state.SystemAppNames.TryGetValue(packageName, out var systemAppName))
             return systemAppName;
 
+        // A failed lookup is remembered as well, otherwise the helper would run on every poll.
         var labels = await GetAppLabelsAsync(holder, [packageName], cancellationToken);
-        if (labels is null || !labels.TryGetValue(packageName, out var label))
-            return null;
-
-        _systemAppNames[packageName] = label;
+        var label = labels?.GetValueOrDefault(packageName) ?? packageName;
+        state.SystemAppNames[packageName] = label;
         return label;
     }
 
@@ -572,25 +658,61 @@ internal sealed partial class AdbWebSocketHandler(
         }
     }
 
+    // The helper stays on the device, so checking once per connection is enough. The entry goes away with the connection.
+    private static readonly ConditionalWeakTable<AdbConnection, HelperState> HelperStates = new();
+
+    private sealed class HelperState
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public bool IsReady { get; set; }
+    }
+
+    /// <summary>Runs the helper, uploads it before if needed. Returns <see langword="null"/> if the helper can't be used.</summary>
+    private static async Task<List<string>?> ExecuteHelperAsync(AdbTvClientHolder holder, string arguments, CancellationToken cancellationToken)
+    {
+        if (!AppNamesHelper.IsAvailable)
+            return null;
+
+        var path = AppNamesHelper.RemotePath;
+        var state = HelperStates.GetValue(holder.Connection, static _ => new HelperState());
+        await state.Semaphore.WaitAsync(cancellationToken);
+        try
+        {
+            if (!state.IsReady)
+            {
+                state.IsReady = (await holder.Connection.ExecuteAsync($"test -s {path}", cancellationToken)).IsSuccess
+                    || (await holder.Connection.ExecuteAsync(
+                        $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {path} && chmod 644 {path}", cancellationToken)).IsSuccess;
+            }
+
+            if (!state.IsReady)
+                return null;
+        }
+        finally
+        {
+            state.Semaphore.Release();
+        }
+
+        var lines = new List<string>();
+        await foreach (string line in holder.Connection.ExecuteLinesAsync($"app_process -cp {path} /system/bin {arguments}", cancellationToken))
+            lines.Add(line);
+
+        // No answer at all can mean that the file is gone. Look again before the next use.
+        if (lines.Count == 0)
+            state.IsReady = false;
+
+        return lines;
+    }
+
     /// <summary>Asks the device for the application names. Returns <see langword="null"/> if the helper can't be used.</summary>
     private static async Task<Dictionary<string, string>?> GetAppLabelsAsync(AdbTvClientHolder holder, List<string> packageNames, CancellationToken cancellationToken)
     {
-        var helperCheck = await holder.Connection.ExecuteAsync($"test -s {AppNamesHelper.RemotePath}", cancellationToken);
-        var helperAvailable = helperCheck.IsSuccess;
-        if (!helperAvailable)
-        {
-            var uploadCommand = $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {AppNamesHelper.RemotePath} && chmod 644 {AppNamesHelper.RemotePath}";
-            var uploadResult = await holder.Connection.ExecuteAsync(uploadCommand, cancellationToken);
-            helperAvailable = uploadResult.IsSuccess;
-        }
-
-        if (!helperAvailable)
+        var lines = await ExecuteHelperAsync(holder, $"uc.adbtv.AppNames {string.Join(' ', packageNames)}", cancellationToken);
+        if (lines is null)
             return null;
 
         var labelsByPackage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var packageArguments = string.Join(' ', packageNames);
-        var helperCommand = $"app_process -cp {AppNamesHelper.RemotePath} /system/bin uc.adbtv.AppNames {packageArguments}";
-        await foreach (string appLine in holder.Connection.ExecuteLinesAsync(helperCommand, cancellationToken))
+        foreach (var appLine in lines)
         {
             var separatorIndex = appLine.IndexOf('\t');
             if (separatorIndex <= 0)
@@ -657,11 +779,11 @@ internal sealed partial class AdbWebSocketHandler(
             return SelectFailedResult;
         }
 
-        if (!entityIdActiveAppMapAlternate.TryGetValue(baseIdentifier.Span, out var activeApp) ||
-            !apps.Contains(activeApp))
-            activeApp = apps[0];
+        int currentIndex = entityIdActiveAppMapAlternate.TryGetValue(baseIdentifier.Span, out var activeApp) ? apps.IndexOf(activeApp) : -1;
+        // "Home", "Off" and system apps are not in this list. "Next" starts with the first app then, "previous" with the last one.
+        if (currentIndex < 0 && !next)
+            currentIndex = apps.Count;
 
-        int currentIndex = apps.IndexOf(activeApp);
         int nextIndex = next ? currentIndex + 1 : currentIndex - 1;
         if (cycle)
         {
@@ -903,11 +1025,17 @@ internal sealed partial class AdbWebSocketHandler(
                 _reportedApps[baseEntityId] = apps;
             }
         }
+        else if (needsApps)
+        {
+            // Polls count while the device sleeps, too. The list is compared right after waking up then.
+            GetEntityAppState(baseEntityId).PollsSinceRefresh++;
+        }
 
         var foregroundPackage = power == PowerState.On && holder is not null && needsApps
             ? await GetForegroundPackageAsync(holder, cancellationToken)
             : null;
         string? activeApp = null;
+        List<string>? selectOptions = null;
         if (subscribedEntities.Any(static e => e.EntityType is EntityType.Select))
         {
             activeApp = power switch
@@ -917,16 +1045,28 @@ internal sealed partial class AdbWebSocketHandler(
                 _ => null
             };
 
-            _reportedActiveApps.TryGetValue(baseEntityId, out var reportedActiveApp);
+            var state = GetEntityAppState(baseEntityId);
+            var reportedActiveApp = state.ReportedActiveApp;
             if (activeApp is not null && !activeApp.Equals(reportedActiveApp, StringComparison.Ordinal))
             {
-                _reportedActiveApps[baseEntityId] = activeApp;
+                state.ReportedActiveApp = activeApp;
                 // "Next" and "previous" start from the app that is really in front.
                 _entityIdActiveAppMap[baseEntityId] = activeApp;
             }
             else
             {
                 activeApp = forceEmit ? reportedActiveApp : null;
+            }
+
+            // The apps are not fetched while the device sleeps, the last known ones stay.
+            var knownApps = apps ?? _reportedApps.GetValueOrDefault(baseEntityId);
+            if (knownApps is not null || power != PowerState.Unknown)
+            {
+                selectOptions = GetSelectOptions(knownApps, state.ReportedActiveApp);
+                if (!forceEmit && state.ReportedOptions is { } reportedOptions && reportedOptions.SequenceEqual(selectOptions, StringComparer.Ordinal))
+                    selectOptions = null;
+                else
+                    state.ReportedOptions = selectOptions;
             }
         }
 
@@ -946,7 +1086,7 @@ internal sealed partial class AdbWebSocketHandler(
                         wsId, cancellationToken);
                     break;
                 case EntityType.Select:
-                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, apps, activeApp, powerChanged, appsChanged, cancellationToken);
+                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, selectOptions, activeApp, powerChanged, cancellationToken);
                     break;
             }
         }
@@ -988,6 +1128,9 @@ internal sealed partial class AdbWebSocketHandler(
                 return;
 
             _reportedApps[baseEntityId] = resolvedApps;
+            var state = GetEntityAppState(baseEntityId);
+            var selectOptions = GetSelectOptions(resolvedApps, state.ReportedActiveApp);
+            state.ReportedOptions = selectOptions;
             foreach (var sub in subscribedEntities)
             {
                 switch (sub.EntityType)
@@ -996,7 +1139,7 @@ internal sealed partial class AdbWebSocketHandler(
                         await EmitMediaPlayerDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, resolvedApps, false, true, cancellationToken);
                         break;
                     case EntityType.Select:
-                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, resolvedApps, null, false, true, cancellationToken);
+                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, selectOptions, null, false, cancellationToken);
                         break;
                 }
             }
@@ -1040,20 +1183,19 @@ internal sealed partial class AdbWebSocketHandler(
         string wsId,
         string entityId,
         PowerState power,
-        List<string>? apps,
+        List<string>? options,
         string? activeApp,
         bool powerChanged,
-        bool appsChanged,
         CancellationToken cancellationToken)
     {
-        if (!powerChanged && !appsChanged && activeApp is null)
+        if (!powerChanged && options is null && activeApp is null)
             return Task.CompletedTask;
 
         var attrs = new SelectStateChangedEventMessageDataAttributes
         {
             State = powerChanged ? MapSelect(power) : null,
             CurrentOption = activeApp,
-            Options = appsChanged && apps is { Count: > 0 } ? [.. apps] : null
+            Options = options is null ? null : [.. options]
         };
 
         return SendMessageAsync(socket,
@@ -1238,8 +1380,8 @@ internal sealed partial class AdbWebSocketHandler(
                 var baseId = msgDataEntityId.AsSpan().GetBaseIdentifier();
                 _reportedPowerStates.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
                 _reportedApps.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
-                _reportedActiveApps.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
-                _mediaTrackers.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
+                _entityAppStates.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
+                ForgetMedia(baseId);
 
                 if (await TryGetAdbTvClientKeyAsync(wsId, msgDataEntityId, cancellationTokenWrapper.ApplicationStopping) is { } adbClientKey)
                     clientKeys.Add(adbClientKey);
@@ -1251,8 +1393,8 @@ internal sealed partial class AdbWebSocketHandler(
             cancellationTokenWrapper.RemoveAllSubscribedEntities();
             _reportedPowerStates.Clear();
             _reportedApps.Clear();
-            _reportedActiveApps.Clear();
-            _mediaTrackers.Clear();
+            _entityAppStates.Clear();
+            ForgetAllMedia();
         }
 
         await TryDisconnectAdbClientsAsync(clientKeys, cancellationTokenWrapper.ApplicationStopping);
@@ -1274,6 +1416,7 @@ internal sealed partial class AdbWebSocketHandler(
                 continue;
 
             var apps = _reportedApps.TryGetValue(entityId, out var reportedApps) && reportedApps.Count > 0 ? reportedApps : null;
+            _entityAppStates.TryGetValue(entityId, out var appState);
 
             yield return new RemoteEntityStateChanged
             {
@@ -1289,8 +1432,8 @@ internal sealed partial class AdbWebSocketHandler(
                 Attributes = new SelectStateChangedEventMessageDataAttributes
                 {
                     State = MapSelect(power),
-                    CurrentOption = _reportedActiveApps.GetValueOrDefault(entityId),
-                    Options = apps is null ? null : [.. apps]
+                    CurrentOption = appState?.ReportedActiveApp,
+                    Options = appState?.ReportedOptions is { } options ? [.. options] : null
                 }
             };
 

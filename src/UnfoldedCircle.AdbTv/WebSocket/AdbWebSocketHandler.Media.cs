@@ -26,12 +26,11 @@ internal sealed partial class AdbWebSocketHandler
     /// <summary>The app needs a moment to load. Until then it can still announce the old position.</summary>
     private static readonly TimeSpan SeekHoldTime = TimeSpan.FromSeconds(4);
 
-    /// <summary>The duration can change without a new title, for example after an advertisement.</summary>
-    private static readonly TimeSpan DurationCheckInterval = TimeSpan.FromSeconds(30);
-
-    /// <summary>Some apps never announce a duration. Don't start the helper all the time for them.</summary>
-    private static readonly TimeSpan MissingDurationCheckInterval = TimeSpan.FromMinutes(1);
-    private const int MissingDurationQuickChecks = 4;
+    /// <summary>
+    /// The duration can change without a new title, for example after an advertisement. Counted in polls, so the load
+    /// on the device follows the polling interval.
+    /// </summary>
+    private const int DurationCheckPolls = 12;
 
     /// <summary>The Remote also sends the current position if a finger rests on the slider. That's not a choice.</summary>
     private const int UnmovedToleranceSeconds = 3;
@@ -54,8 +53,13 @@ internal sealed partial class AdbWebSocketHandler
         public string PackageName { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public int Duration { get; set; }
-        public int DurationChecks { get; set; }
-        public long LastDurationCheck { get; set; }
+        public int PollsUntilDurationCheck { get; set; }
+
+        /// <summary>
+        /// Polls to wait if the duration is missing or too short. An app that is still loading announces it soon, others
+        /// never do. So the wait doubles every time. Zero while the duration is fine.
+        /// </summary>
+        public int DurationRetryPolls { get; set; }
         public ReportedMedia? Reported { get; set; }
         public int PreviousPosition { get; set; }
 
@@ -67,6 +71,33 @@ internal sealed partial class AdbWebSocketHandler
         /// <summary>While choosing and right after seeking, the position on the device is not the one to show.</summary>
         public bool HoldsPosition => PendingSeek is not null
             || (LastSeek is { } lastSeek && Stopwatch.GetElapsedTime(lastSeek) < SeekHoldTime);
+
+        public void CancelPendingSeek()
+        {
+            PendingSeek?.Cancel();
+            PendingSeek = null;
+        }
+
+        public void DurationChecked(bool isUsable)
+        {
+            DurationRetryPolls = isUsable ? 0 : Math.Clamp(DurationRetryPolls * 2, 1, DurationCheckPolls);
+            PollsUntilDurationCheck = isUsable ? DurationCheckPolls : DurationRetryPolls;
+        }
+    }
+
+    private void ForgetMedia(ReadOnlySpan<char> baseEntityId)
+    {
+        if (!_mediaTrackers.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseEntityId, out var tracker))
+            return;
+
+        lock (tracker.Lock)
+            tracker.CancelPendingSeek();
+    }
+
+    private void ForgetAllMedia()
+    {
+        foreach (var baseEntityId in _mediaTrackers.Keys)
+            ForgetMedia(baseEntityId);
     }
 
     /// <summary>
@@ -96,32 +127,33 @@ internal sealed partial class AdbWebSocketHandler
         {
             if (!string.Equals(key, tracker.Key, StringComparison.Ordinal))
             {
-                tracker.PendingSeek?.Cancel();
-                tracker.PendingSeek = null;
+                tracker.CancelPendingSeek();
                 tracker.LastSeek = null;
                 tracker.Key = key;
                 tracker.PackageName = session?.PackageName ?? string.Empty;
                 tracker.Title = string.Empty;
                 tracker.Duration = 0;
-                tracker.DurationChecks = 0;
+                tracker.PollsUntilDurationCheck = 0;
+                tracker.DurationRetryPolls = 0;
+            }
+            else
+            {
+                tracker.PollsUntilDurationCheck--;
             }
 
-            var sinceLastCheck = Stopwatch.GetElapsedTime(tracker.LastDurationCheck);
             checkDuration = session is not null
-                && (tracker.DurationChecks == 0
-                    || (tracker.Duration == 0
-                        ? tracker.DurationChecks < MissingDurationQuickChecks || sinceLastCheck > MissingDurationCheckInterval
-                        : sinceLastCheck > DurationCheckInterval || session.PositionMs / 1000 > tracker.Duration));
+                && (tracker.PollsUntilDurationCheck <= 0
+                    || (tracker.DurationRetryPolls == 0 && session.PositionMs / 1000 > tracker.Duration));
         }
 
-        if (checkDuration && await GetMediaDurationAsync(holder!, session!.PackageName, cancellationToken) is var (duration, title))
+        if (checkDuration)
         {
+            var (duration, title) = await GetMediaDurationAsync(holder!, session!.PackageName, cancellationToken);
             lock (tracker.Lock)
             {
-                tracker.DurationChecks++;
-                tracker.LastDurationCheck = Stopwatch.GetTimestamp();
                 tracker.Duration = duration;
                 tracker.Title = title;
+                tracker.DurationChecked(duration > 0 && session.PositionMs / 1000 <= duration);
             }
         }
 
@@ -236,9 +268,9 @@ internal sealed partial class AdbWebSocketHandler
         return endIndex > 0 && double.TryParse(value[..endIndex], NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
     }
 
-    private static async Task<(int Duration, string Title)?> GetMediaDurationAsync(AdbTvClientHolder holder, string packageName, CancellationToken cancellationToken)
+    private static async Task<(int Duration, string Title)> GetMediaDurationAsync(AdbTvClientHolder holder, string packageName, CancellationToken cancellationToken)
     {
-        await foreach (string line in ExecuteMediaHelperAsync(holder, $"duration {packageName}", cancellationToken))
+        foreach (var line in await ExecuteHelperAsync(holder, $"uc.adbtv.MediaSession duration {packageName}", cancellationToken) ?? [])
         {
             var separatorIndex = line.IndexOf('\t', StringComparison.Ordinal);
             if (separatorIndex > 0 && long.TryParse(line.AsSpan(0, separatorIndex), NumberStyles.None, CultureInfo.InvariantCulture, out var durationMs))
@@ -246,22 +278,6 @@ internal sealed partial class AdbWebSocketHandler
         }
 
         return (0, string.Empty);
-    }
-
-    private static async IAsyncEnumerable<string> ExecuteMediaHelperAsync(
-        AdbTvClientHolder holder,
-        string arguments,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        var path = AppNamesHelper.RemotePath;
-        if (!(await holder.Connection.ExecuteAsync($"test -s {path}", cancellationToken)).IsSuccess
-            && !(await holder.Connection.ExecuteAsync(
-                $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {path} && chmod 644 {path}", cancellationToken)).IsSuccess)
-            yield break;
-
-        await foreach (string line in holder.Connection.ExecuteLinesAsync(
-                           $"app_process -cp {path} /system/bin uc.adbtv.MediaSession {arguments}", cancellationToken))
-            yield return line;
     }
 
     /// <summary>
@@ -362,10 +378,9 @@ internal sealed partial class AdbWebSocketHandler
                     return;
 
                 _logger.SeekingMedia(baseEntityId, packageName, target);
-                var isDone = false;
-                await foreach (string line in ExecuteMediaHelperAsync(
-                                   holder, string.Create(CultureInfo.InvariantCulture, $"seek {packageName} {target * 1000L}"), cancellationToken))
-                    isDone |= line.StartsWith("ok", StringComparison.Ordinal);
+                var lines = await ExecuteHelperAsync(
+                    holder, string.Create(CultureInfo.InvariantCulture, $"uc.adbtv.MediaSession seek {packageName} {target * 1000L}"), cancellationToken);
+                var isDone = lines?.Exists(static line => line.StartsWith("ok", StringComparison.Ordinal)) == true;
 
                 lock (tracker.Lock)
                     tracker.LastSeek = isDone ? Stopwatch.GetTimestamp() : null;
@@ -379,6 +394,15 @@ internal sealed partial class AdbWebSocketHandler
                 _logger.FailedToSeekMedia(e, baseEntityId);
                 lock (tracker.Lock)
                     tracker.LastSeek = null;
+            }
+            finally
+            {
+                // Still set if the Remote disconnected while waiting. The position would be held forever then.
+                lock (tracker.Lock)
+                {
+                    if (ReferenceEquals(tracker.PendingSeek, pending))
+                        tracker.PendingSeek = null;
+                }
             }
         }
     }
