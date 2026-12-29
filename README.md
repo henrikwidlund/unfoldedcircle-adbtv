@@ -63,7 +63,7 @@ Select an option to start the app on the device.
 - Apps are shown with their application name, for example `YouTube`, and not with the package name, for example `com.google.android.youtube.tv`.
 - The application names are read from the device with a small helper that is uploaded to the device on first use. Until the names are ready, or if the helper fails, the package name is shown instead.
 - The list is loaded when the device is on. It is compared with the installed apps on every sixth poll, so new and removed apps show up on their own.
-- The App select entity shows the app in front, no matter how it was started. It has two more options: `Home Screen` for the home screen and `Off` while the device sleeps. Selecting them opens the home screen or puts the device to sleep. A system app, for example the settings, is only listed while it is in front.
+- The App select entity shows the app in front, no matter how it was started. It has one more option, `Home Screen`. Selecting it wakes the device if needed and opens the home screen. While the device is off, `--` is shown. A system app in front is shown as well. If it can be opened, for example the settings, it is listed as long as it is in front.
 - Select option accepts the application name, the package name or `Application name (package.name)`.
 - Apps that are not in the list can be started with the `APP:` command, see below.
 

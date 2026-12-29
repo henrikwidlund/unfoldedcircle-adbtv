@@ -7,51 +7,55 @@ public class EntityAppStateTests
     private static readonly List<string> Apps = ["TiviMate", "YouTube"];
 
     [Test]
-    [Arguments(null)]
-    [Arguments("YouTube")]
-    [Arguments("Home Screen")]
-    [Arguments("Off")]
-    public async Task OptionsAreTheAppsHomeScreenAndOff(string? activeApp)
-        => await Assert.That(EntityAppState.GetSelectOptions(Apps, activeApp).SequenceEqual(["TiviMate", "YouTube", "Home Screen", "Off"])).IsTrue();
+    [Arguments("YouTube", true)]
+    [Arguments("Home Screen", true)]
+    [Arguments("--", false)]
+    [Arguments("Inputs", false)]
+    public async Task OptionsAreTheAppsAndHomeScreen(string activeApp, bool canStart)
+    {
+        var state = new EntityAppState();
+        state.SetActiveApp(activeApp, canStart);
+        state.UpdateOptions(Apps);
+        await Assert.That(state.Options!.SequenceEqual(["TiviMate", "YouTube", "Home Screen"])).IsTrue();
+        await Assert.That(state.ActiveApp).IsEqualTo(activeApp);
+    }
 
     [Test]
-    public async Task SystemAppInFrontIsAnOption()
-        => await Assert.That(EntityAppState.GetSelectOptions(Apps, "Settings").SequenceEqual(["TiviMate", "YouTube", "Settings", "Home Screen", "Off"])).IsTrue();
+    public async Task SystemAppInFrontIsAnOptionIfItCanStart()
+    {
+        var state = new EntityAppState();
+        state.SetActiveApp("Settings", canStart: true);
+        state.UpdateOptions(Apps);
+        await Assert.That(state.Options!.SequenceEqual(["TiviMate", "YouTube", "Settings", "Home Screen"])).IsTrue();
+    }
 
     [Test]
     public async Task OptionsOnlyChangeWithTheListOrASystemApp()
     {
-        var state = new EntityAppState { ActiveApp = "YouTube" };
+        var state = new EntityAppState();
+        state.SetActiveApp("YouTube", canStart: true);
         await Assert.That(state.UpdateOptions(Apps)).IsTrue();
         await Assert.That(state.UpdateOptions(Apps)).IsFalse();
 
-        state.ActiveApp = "TiviMate";
+        state.SetActiveApp("TiviMate", canStart: true);
+        await Assert.That(state.UpdateOptions(Apps)).IsFalse();
+        state.SetActiveApp(EntityAppState.NoAppName, canStart: false);
         await Assert.That(state.UpdateOptions(Apps)).IsFalse();
 
-        state.ActiveApp = "Settings";
+        state.SetActiveApp("Settings", canStart: true);
         await Assert.That(state.UpdateOptions(Apps)).IsTrue();
         await Assert.That(state.Options!).Contains("Settings");
 
-        state.ActiveApp = "YouTube";
+        state.SetActiveApp("YouTube", canStart: true);
         await Assert.That(state.UpdateOptions(Apps)).IsTrue();
         await Assert.That(state.Options!).DoesNotContain("Settings");
 
         // Just uninstalled, but still the current option: it stays until the next app is in front.
         List<string> remainingApps = ["TiviMate"];
         await Assert.That(state.UpdateOptions(remainingApps)).IsFalse();
-        state.ActiveApp = EntityAppState.HomeScreenName;
+        state.SetActiveApp(EntityAppState.HomeScreenName, canStart: true);
         await Assert.That(state.UpdateOptions(remainingApps)).IsTrue();
         await Assert.That(state.Options!).DoesNotContain("YouTube");
-    }
-
-    [Test]
-    public async Task CurrentOptionIsUnknownUntilThereAreOptions()
-    {
-        var state = new EntityAppState { ActiveApp = EntityAppState.DeviceOffName };
-        await Assert.That(state.CurrentOption).IsNull();
-
-        state.UpdateOptions(Apps);
-        await Assert.That(state.CurrentOption).IsEqualTo(EntityAppState.DeviceOffName);
     }
 
     [Test]
