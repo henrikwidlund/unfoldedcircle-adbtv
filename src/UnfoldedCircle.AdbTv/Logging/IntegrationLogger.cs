@@ -142,11 +142,20 @@ internal static partial class IntegrationLogger
     public static partial void SkippingConnectDuringBackoff(this ILogger logger, in AdbTvClientKey clientKey);
 
     [LoggerMessage(EventId = 51, Level = LogLevel.Information, Message = "App list of {EntityId} changed: {Before} apps before, {After} now.")]
-    public static partial void AppListRefreshed(this ILogger logger, string entityId, int before, int after);
+    public static partial void AppListChanged(this ILogger logger, string entityId, int before, int after);
 
-    [LoggerMessage(EventId = 52, Level = LogLevel.Information, Message = "Seeking {EntityId} in {PackageName} to {Position} s.")]
+    [LoggerMessage(EventId = 52, Level = LogLevel.Warning, Message = "Failed to update the apps of {EntityId}.")]
+    public static partial void FailedToUpdateApps(this ILogger logger, Exception exception, string entityId);
+
+    [LoggerMessage(EventId = 53, Level = LogLevel.Warning, Message = "Key event failed for client {ClientKey}: '{Command}'. Error: {Error}")]
+    public static partial void KeyEventFailed(this ILogger logger, in AdbTvClientKey clientKey, string command, string error);
+
+    [LoggerMessage(EventId = 54, Level = LogLevel.Information, Message = "Seeking {EntityId} in {PackageName} to {Position} s.")]
     public static partial void SeekingMedia(this ILogger logger, string entityId, string packageName, int position);
 
-    [LoggerMessage(EventId = 53, Level = LogLevel.Warning, Message = "Failed to seek {EntityId}.")]
+    [LoggerMessage(EventId = 55, Level = LogLevel.Warning, Message = "Failed to seek {EntityId}.")]
     public static partial void FailedToSeekMedia(this ILogger logger, Exception exception, string entityId);
+
+    [LoggerMessage(EventId = 56, Level = LogLevel.Warning, Message = "Failed to update the media information of {EntityId}.")]
+    public static partial void FailedToUpdateMedia(this ILogger logger, Exception exception, string entityId);
 }

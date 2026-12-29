@@ -17,4 +17,7 @@
   <Folder Name="/src/">
     <Project Path="src/UnfoldedCircle.AdbTv/UnfoldedCircle.AdbTv.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/UnfoldedCircle.AdbTv.Tests/UnfoldedCircle.AdbTv.Tests.csproj" />
+  </Folder>
 </Solution>

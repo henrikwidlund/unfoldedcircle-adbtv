@@ -35,13 +35,7 @@ internal sealed partial class AdbWebSocketHandler
     /// <summary>The Remote also sends the current position if a finger rests on the slider. That's not a choice.</summary>
     private const int UnmovedToleranceSeconds = 3;
 
-    private const string MediaSessionCommand =
-        "cat /proc/uptime; dumpsys media_session | grep -E '^ +(package=|state=PlaybackState|metadata:)'";
-
-    private const long ActionSeekTo = 1 << 8;
     private readonly ConcurrentDictionary<string, MediaTracker> _mediaTrackers = new(StringComparer.OrdinalIgnoreCase);
-
-    private sealed record MediaSession(string PackageName, string Description, long PositionMs);
 
     /// <summary>What the Remote was told last. Nothing playing is reported as zero.</summary>
     private readonly record struct ReportedMedia(string Title, int Duration, int Position);
@@ -116,8 +110,8 @@ internal sealed partial class AdbWebSocketHandler
     private async ValueTask UpdateMediaAsync(
         System.Net.WebSockets.WebSocket socket,
         string wsId,
-        string baseEntityId,
         string entityId,
+        MediaTracker tracker,
         AdbTvClientHolder? holder,
         string? foregroundPackage,
         bool forceEmit,
@@ -126,10 +120,9 @@ internal sealed partial class AdbWebSocketHandler
         if (!AppNamesHelper.IsAvailable)
             return;
 
-        var tracker = _mediaTrackers.GetOrAdd(baseEntityId, static _ => new MediaTracker());
         var session = holder is null || foregroundPackage is null
             ? null
-            : await GetMediaSessionAsync(holder, foregroundPackage, cancellationToken);
+            : MediaSession.Parse((await holder.Connection.ExecuteAsync(MediaSession.Command, cancellationToken)).Stdout, foregroundPackage);
         var key = session is null ? null : $"{session.PackageName}\n{session.Description}";
         bool checkDuration;
         lock (tracker.Lock)
@@ -157,7 +150,8 @@ internal sealed partial class AdbWebSocketHandler
 
         if (checkDuration)
         {
-            var (duration, title) = await GetMediaDurationAsync(holder!, session!.PackageName, cancellationToken);
+            var (duration, title) = MediaSession.ParseDuration(
+                await ExecuteHelperAsync(holder!, $"uc.adbtv.MediaSession duration {session!.PackageName}", cancellationToken));
             lock (tracker.Lock)
             {
                 tracker.Duration = duration;
@@ -204,91 +198,6 @@ internal sealed partial class AdbWebSocketHandler
                 entityId),
             wsId, cancellationToken);
 
-    private static async Task<MediaSession?> GetMediaSessionAsync(AdbTvClientHolder holder, string packageName, CancellationToken cancellationToken)
-    {
-        long uptimeMs = 0;
-        string? sessionPackage = null;
-        long? positionMs = null;
-        MediaSession? result = null;
-        await foreach (string answerLine in holder.Connection.ExecuteLinesAsync(MediaSessionCommand, cancellationToken))
-        {
-            var line = answerLine.AsSpan().Trim();
-            if (uptimeMs == 0 && TryParseUptime(line, out uptimeMs))
-                continue;
-
-            if (line.StartsWith("package=", StringComparison.Ordinal))
-            {
-                sessionPackage = line["package=".Length..].ToString();
-                positionMs = null;
-            }
-            else if (line.StartsWith("state=PlaybackState", StringComparison.Ordinal))
-            {
-                positionMs = GetSeekablePosition(line, uptimeMs);
-            }
-            else if (line.StartsWith("metadata:", StringComparison.Ordinal)
-                     && result is null
-                     && positionMs is { } position
-                     && packageName.Equals(sessionPackage, StringComparison.Ordinal))
-            {
-                var separatorIndex = line.IndexOf("description=", StringComparison.Ordinal);
-                result = new MediaSession(packageName, separatorIndex < 0 ? string.Empty : line[separatorIndex..].ToString(), position);
-            }
-        }
-
-        return result;
-    }
-
-    private static bool TryParseUptime(ReadOnlySpan<char> line, out long uptimeMs)
-    {
-        // 147667.32 534808.64: the same clock as "updated" of the playback state
-        uptimeMs = 0;
-        var separatorIndex = line.IndexOf(' ');
-        if (separatorIndex <= 0 || !double.TryParse(line[..separatorIndex], NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            return false;
-
-        uptimeMs = (long)(seconds * 1000);
-        return true;
-    }
-
-    /// <summary>Current position in milliseconds, or <see langword="null"/> if nothing is playing or paused, or seeking is not possible.</summary>
-    private static long? GetSeekablePosition(ReadOnlySpan<char> line, long uptimeMs)
-    {
-        // state=PlaybackState {state=PLAYING(3), position=161856, buffered position=0, speed=1.0, updated=147470349, actions=1049455, ...
-        var state = GetNumber(line, "{state=", '(', ')');
-        if (state is not (2 or 3 or 4 or 5 or 6)
-            || GetNumber(line, "actions=") is not { } actions || ((long)actions & ActionSeekTo) == 0
-            || GetNumber(line, " position=") is not { } position)
-            return null;
-
-        if (state != 3 || GetNumber(line, "speed=") is not { } speed || GetNumber(line, "updated=") is not { } updated)
-            return (long)position;
-
-        return (long)(position + Math.Max(0, uptimeMs - updated) * speed);
-    }
-
-    private static double? GetNumber(ReadOnlySpan<char> line, ReadOnlySpan<char> name, char start = '=', char end = ',')
-    {
-        var index = line.IndexOf(name, StringComparison.Ordinal);
-        if (index < 0)
-            return null;
-
-        var value = start == '=' ? line[(index + name.Length)..] : line[index..][(line[index..].IndexOf(start) + 1)..];
-        var endIndex = value.IndexOf(end);
-        return endIndex > 0 && double.TryParse(value[..endIndex], NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
-    }
-
-    private static async Task<(int Duration, string Title)> GetMediaDurationAsync(AdbTvClientHolder holder, string packageName, CancellationToken cancellationToken)
-    {
-        foreach (var line in await ExecuteHelperAsync(holder, $"uc.adbtv.MediaSession duration {packageName}", cancellationToken) ?? [])
-        {
-            var separatorIndex = line.IndexOf('\t', StringComparison.Ordinal);
-            if (separatorIndex > 0 && long.TryParse(line.AsSpan(0, separatorIndex), NumberStyles.None, CultureInfo.InvariantCulture, out var durationMs))
-                return ((int)Math.Min(durationMs / 1000, int.MaxValue), line[(separatorIndex + 1)..].Trim());
-        }
-
-        return (0, string.Empty);
-    }
-
     /// <summary>
     /// Seeks once to the last chosen position. While a finger is on the touch slider, the Remote sends the position every
     /// 0.2 seconds, as long as it differs from the reported one. It doesn't tell when the finger is lifted. If the
@@ -301,8 +210,7 @@ internal sealed partial class AdbWebSocketHandler
         int position,
         CancellationToken cancellationToken)
     {
-        var baseEntityId = entityId.AsMemory().GetBaseIdentifier().ToString();
-        if (!_mediaTrackers.TryGetValue(baseEntityId, out var tracker))
+        if (!_mediaTrackers.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(entityId.AsSpan().GetBaseIdentifier(), out var tracker))
             return EntityCommandResult.Failure;
 
         ReportedMedia media;
@@ -328,7 +236,7 @@ internal sealed partial class AdbWebSocketHandler
             tracker.SeekTarget = position;
             var pending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             tracker.PendingSeek = pending;
-            _ = SeekAfterDelayAsync(socket, wsId, baseEntityId, entityId, tracker, pending);
+            _ = SeekAfterDelayAsync(socket, wsId, entityId, tracker, pending);
 
             if (!tracker.SeekMoved)
                 return EntityCommandResult.Other;
@@ -348,7 +256,6 @@ internal sealed partial class AdbWebSocketHandler
     private async Task SeekAfterDelayAsync(
         System.Net.WebSockets.WebSocket socket,
         string wsId,
-        string baseEntityId,
         string entityId,
         MediaTracker tracker,
         CancellationTokenSource pending)
@@ -386,10 +293,10 @@ internal sealed partial class AdbWebSocketHandler
                 if (holder is null)
                     return;
 
-                _logger.SeekingMedia(baseEntityId, packageName, target);
-                var lines = await ExecuteHelperAsync(
+                _logger.SeekingMedia(entityId, packageName, target);
+                var output = await ExecuteHelperAsync(
                     holder, string.Create(CultureInfo.InvariantCulture, $"uc.adbtv.MediaSession seek {packageName} {target * 1000L}"), cancellationToken);
-                var isDone = lines?.Exists(static line => line.StartsWith("ok", StringComparison.Ordinal)) == true;
+                var isDone = output is not null && output.StartsWith("ok", StringComparison.Ordinal);
 
                 lock (tracker.Lock)
                     tracker.LastSeek = isDone ? Stopwatch.GetTimestamp() : null;
@@ -400,7 +307,7 @@ internal sealed partial class AdbWebSocketHandler
             }
             catch (Exception e)
             {
-                _logger.FailedToSeekMedia(e, baseEntityId);
+                _logger.FailedToSeekMedia(e, entityId);
                 lock (tracker.Lock)
                     tracker.LastSeek = null;
             }
