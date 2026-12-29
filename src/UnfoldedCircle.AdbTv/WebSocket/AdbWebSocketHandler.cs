@@ -467,9 +467,9 @@ internal sealed partial class AdbWebSocketHandler(
     /// The installed apps, "Home" and "Off". The current option has to be one of the options, so a system app is added
     /// while it is in front.
     /// </summary>
-    private static List<string> GetSelectOptions(List<string>? apps, string? activeApp)
+    private static List<string> GetSelectOptions(List<string> apps, string? activeApp)
     {
-        var options = new List<string>(apps ?? []);
+        var options = new List<string>(apps);
         if (activeApp is not (null or HomeScreenName or DeviceOffName) && !options.Contains(activeApp))
             options.Add(activeApp);
 
@@ -1049,9 +1049,10 @@ internal sealed partial class AdbWebSocketHandler(
                 activeApp = forceEmit ? reportedActiveApp : null;
             }
 
-            // The apps are not fetched while the device sleeps, the last known ones stay.
+            // The apps are not fetched while the device sleeps, the last known ones stay. Without any, right after a start
+            // of the driver, nothing is sent, so the list on the Remote is not replaced by one without apps.
             var knownApps = apps ?? _reportedApps.GetValueOrDefault(baseEntityId);
-            if (knownApps is not null || power != PowerState.Unknown)
+            if (knownApps is not null)
             {
                 selectOptions = GetSelectOptions(knownApps, state.ReportedActiveApp);
                 if (!forceEmit && state.ReportedOptions is { } reportedOptions && reportedOptions.SequenceEqual(selectOptions, StringComparer.Ordinal))
