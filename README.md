@@ -62,9 +62,18 @@ Select an option to start the app on the device.
 
 - Apps are shown with their application name, for example `YouTube`, and not with the package name, for example `com.google.android.youtube.tv`.
 - The application names are read from the device with a small helper that is uploaded to the device on first use. Until the names are ready, or if the helper fails, the package name is shown instead.
-- The list is loaded when the device is on.
+- The list is loaded when the device is on. It is compared with the installed apps on every sixth poll, so new and removed apps show up on their own.
+- The App select entity shows the app in front, no matter how it was started. It has one more option, `Home Screen`. Selecting it wakes the device if needed and opens the home screen. While the device is off, `--` is shown. A system app in front is shown as well. If it can be opened, for example the settings, it is listed as long as it is in front.
 - Select option accepts the application name, the package name or `Application name (package.name)`.
 - Apps that are not in the list can be started with the `APP:` command, see below.
+
+### Seeking with the touch slider
+
+The Media Player entity reports title, duration and position of the app in front and supports seeking. To use the touch slider of the Remote 3, add the Media Player entity to an activity and select it as the target of the touch slider.
+
+- The information is taken from the media session of the app. It works with every app that announces a duration there, for example YouTube. Without a duration, as with Prime Video or live TV, the touch slider does nothing.
+- The app seeks once, 1.5 seconds after the finger is lifted. Touching the slider again before that continues choosing.
+- The entity also reports whether the app is playing or paused. While playing, the Remote moves the position on by itself between the polls.
 
 ### Additional commands
 

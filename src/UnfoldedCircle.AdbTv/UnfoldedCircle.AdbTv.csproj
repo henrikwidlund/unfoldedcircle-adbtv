@@ -41,6 +41,10 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="UnfoldedCircle.AdbTv.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
         <Content Include="..\.dockerignore">
             <Link>.dockerignore</Link>
         </Content>
@@ -60,7 +64,7 @@
         <PackageReference Include="Microsoft.DotNet.ILCompiler" Version="11.0.1" />
         <PackageReference Include="NetEscapades.EnumGenerators" Version="1.0.0-beta21" />
         <PackageReference Include="Theodicean.SharpAdb" Version="0.0.11" />
-        <PackageReference Include="Theodicean.UnfoldedCircle.Server" Version="0.0.21" />
+        <PackageReference Include="Theodicean.UnfoldedCircle.Server" Version="0.0.22" />
     </ItemGroup>
 
 </Project>

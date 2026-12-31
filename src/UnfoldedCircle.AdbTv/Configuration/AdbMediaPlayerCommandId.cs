@@ -186,5 +186,12 @@ public enum AdbMediaPlayerCommandId : byte
     PowerStateOn,
 
     [JsonStringEnumMemberName(AdbTvRemoteCommands.PowerStateOff)]
-    PowerStateOff
+    PowerStateOff,
+
+    /// <summary>
+    /// Seek to a media position.
+    /// </summary>
+    /// <remarks>Parameters: media_position</remarks>
+    [JsonStringEnumMemberName(MediaPlayerCommandIdConstants.Seek)]
+    Seek
 }

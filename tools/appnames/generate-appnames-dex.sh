@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SOURCE_FILE="$ROOT_DIR/tools/appnames/AppNames.java"
+SOURCE_DIR="$ROOT_DIR/tools/appnames"
 OUTPUT_FILE="${1:-$ROOT_DIR/tools/appnames/appnames.dex}"
 OUTPUT_DIR="$(dirname "$OUTPUT_FILE")"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/uc-adbtv-appnames.XXXXXX")"
@@ -38,12 +38,12 @@ mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$OUTPUT_DIR"
 
 javac --release 8 \
     -d "$BUILD_DIR/classes" \
-    "$SOURCE_FILE"
+    "$SOURCE_DIR/AppNames.java" "$SOURCE_DIR/MediaSession.java"
 
 "$D8_BIN" \
     --min-api 24 \
     --output "$BUILD_DIR/dex" \
-    "$BUILD_DIR/classes/uc/adbtv/AppNames.class"
+    "$BUILD_DIR/classes/uc/adbtv/AppNames.class" "$BUILD_DIR/classes/uc/adbtv/MediaSession.class"
 
 cp "$BUILD_DIR/dex/classes.dex" "$OUTPUT_FILE"
 

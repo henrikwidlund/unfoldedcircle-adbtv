@@ -2,6 +2,8 @@
 
 `AppNames.java` contains the Android helper used to resolve package names to user-facing application labels through Android's `PackageManager`.
 
+`MediaSession.java` is part of the same DEX. It reads the media duration of an app and seeks in it, because the shell offers no command for either.
+
 The compiled helper is generated at build time as `tools/appnames/appnames.dex`. The generated DEX is not stored in source control. The .NET project embeds it as the manifest resource `UnfoldedCircle.AdbTv.AppNames.dex` when the generated file exists.
 
 ## Local build
@@ -17,7 +19,7 @@ Generation requires `javac` and Android Build Tools (`d8`). If `d8` is not on `P
 
 ## Modifying the Android helper
 
-After changing `tools/appnames/AppNames.java`, regenerate the DEX locally to validate the source. The generated DEX remains an untracked build artifact.
+After changing `tools/appnames/AppNames.java` or `tools/appnames/MediaSession.java`, regenerate the DEX locally to validate the source. The generated DEX remains an untracked build artifact.
 
 ## Runtime
 
@@ -25,4 +27,4 @@ After changing `tools/appnames/AppNames.java`, regenerate the DEX locally to val
 
 ## GitHub Actions
 
-CI, release, and Docker workflows generate the DEX from `AppNames.java` before packaging. This keeps packaged binaries reproducible from reviewed source.
+CI, release, and Docker workflows generate the DEX from these sources before packaging. This keeps packaged binaries reproducible from reviewed source.
