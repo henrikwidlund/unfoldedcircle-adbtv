@@ -242,8 +242,11 @@ internal sealed partial class AdbWebSocketHandler
         }
     };
 
-    /// <summary>Seeking and the media information need the helper. Without it, the Remote would show a slider that does nothing.</summary>
-    private static readonly HashSet<MediaPlayerEntityFeature> MediaPlayerFeatures =
+    /// <summary>
+    /// Seeking and the media information need the helper, and the device has to allow it. Otherwise the Remote would show a slider
+    /// that does nothing.
+    /// </summary>
+    private static HashSet<MediaPlayerEntityFeature> GetMediaPlayerFeatures(AdbConfigurationItem entity) =>
     [
         MediaPlayerEntityFeature.OnOff,
         MediaPlayerEntityFeature.Toggle,
@@ -255,7 +258,7 @@ internal sealed partial class AdbWebSocketHandler
         MediaPlayerEntityFeature.Info,
         MediaPlayerEntityFeature.SelectSource,
         MediaPlayerEntityFeature.Settings,
-        .. AppNamesHelper.IsAvailable
+        .. AppNamesHelper.IsAvailable && entity.CanSeek is not false
             ? [
                 MediaPlayerEntityFeature.Seek,
                 MediaPlayerEntityFeature.MediaDuration,
@@ -294,7 +297,7 @@ internal sealed partial class AdbWebSocketHandler
                 EntityId = adbConfigurationItem.EntityId.GetIdentifier(EntityType.MediaPlayer),
                 EntityType = EntityType.MediaPlayer,
                 Name = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["en"] = adbConfigurationItem.EntityName },
-                Features = MediaPlayerFeatures,
+                Features = GetMediaPlayerFeatures(adbConfigurationItem),
                 Options = new Dictionary<string, ISet<string>>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["simple_commands"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

@@ -26,4 +26,11 @@ public sealed record AdbConfigurationItem : UnfoldedCircleConfigurationItem
     /// date as a fallback for when mDNS resolution is unavailable (e.g. multicast blocked on the network).
     /// </summary>
     public string? PairedDeviceGuid { get; init; }
+
+    /// <summary>
+    /// Whether the device allows reading the media information and seeking. Android 9 and older don't. Asked during setup.
+    /// <see langword="null"/> if that is not known yet, for example for a device from an older version of this integration.
+    /// It is asked after the next connect then.
+    /// </summary>
+    public bool? CanSeek { get; init; }
 }

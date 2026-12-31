@@ -71,7 +71,7 @@ public class EntityMediaStateTests
     [Test]
     [Arguments("PLAYING(3)", State.Playing)]
     [Arguments("3", State.Playing)]
-    [Arguments("FAST_FORWARDING(4)", State.Playing)]
+    [Arguments("FAST_FORWARDING(4)", State.Buffering)]
     [Arguments("PAUSED(2)", State.Paused)]
     [Arguments("2", State.Paused)]
     [Arguments("BUFFERING(6)", State.Buffering)]
@@ -353,5 +353,22 @@ public class EntityMediaStateTests
             const string output = "package=com.example.player\nstate=PlaybackState {state=3, position=1000, actions=256, x\nmetadata: description=Live\n";
             return MediaSession.TryParse(output, Package, out var session) && _state.SetSession(Package, session, TimeSpan.Zero);
         }
+    }
+
+    [Test]
+    [Arguments("FAST_FORWARDING(4)")]
+    [Arguments("REWINDING(5)")]
+    [Arguments("5")]
+    public async Task PositionStandsStillWhileWinding(string state)
+    {
+        Poll(100);
+        _time.Advance(5);
+        var media = Poll(80, state)!.Value.Media;
+        await Assert.That(media.Playback).IsEqualTo(State.Buffering);
+        await Assert.That(media.Position).IsEqualTo(80);
+
+        _time.Advance(5);
+        await Assert.That(Poll(60, state)!.Value.Media.Position).IsEqualTo(60);
+        await Assert.That(Poll(60)!.Value.Media.Playback).IsEqualTo(State.Playing);
     }
 }

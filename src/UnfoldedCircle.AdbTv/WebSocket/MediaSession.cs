@@ -96,6 +96,17 @@ internal readonly ref struct MediaSession
         return (0, string.Empty);
     }
 
+    /// <summary>
+    /// Whether the device lets the helper read and control the media sessions. Android 9 doesn't. <see langword="null"/> if the
+    /// helper could not tell.
+    /// </summary>
+    public static bool? ParseAccess(ReadOnlySpan<char> output) => output.Trim() switch
+    {
+        "allowed" => true,
+        "denied" => false,
+        _ => null
+    };
+
     private static bool TryParseUptime(ReadOnlySpan<char> line, out long uptimeMs)
     {
         // Seconds since the start, then the idle time of all cores.

@@ -82,6 +82,9 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
     private int _target;
     private long? _lastSeek;
 
+    /// <summary>Whether the device has been asked if it allows seeking. Only once, if it could not tell.</summary>
+    public bool IsAccessChecked { get; set; }
+
     /// <summary>Taken while an update is created and sent, so the Remote gets the updates in the order they were created.</summary>
     public SemaphoreSlim SendOrder { get; } = new(1, 1);
 
@@ -318,8 +321,9 @@ internal sealed class EntityMediaState(TimeProvider timeProvider)
         _playback = session.State switch
         {
             PlaybackState.Paused => State.Paused,
-            PlaybackState.Buffering => State.Buffering,
-            _ => State.Playing
+            PlaybackState.Playing => State.Playing,
+            // Also for fast forward and rewind: while playing, the Remote would move the position on at normal speed.
+            _ => State.Buffering
         };
         _position = (int)Math.Clamp(session.PositionMs / 1000, 0, int.MaxValue);
         // The position is reported in seconds. While playing, the full second was reached a moment earlier.

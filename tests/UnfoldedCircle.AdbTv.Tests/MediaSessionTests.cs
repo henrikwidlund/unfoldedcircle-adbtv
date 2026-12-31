@@ -80,4 +80,12 @@ public class MediaSessionTests
     [Arguments("-1\tLive")]
     public async Task NoDurationIsZero(string output)
         => await Assert.That(MediaSession.ParseDuration(output)).IsEqualTo((0, string.Empty));
+
+    [Test]
+    [Arguments("allowed\n", true)]
+    [Arguments("denied\r\n", false)]
+    [Arguments("", null)]
+    [Arguments("java.lang.NoSuchMethodException", null)]
+    public async Task OnlyAClearAnswerAboutTheAccessCounts(string output, bool? expected)
+        => await Assert.That(MediaSession.ParseAccess(output)).IsEqualTo(expected);
 }

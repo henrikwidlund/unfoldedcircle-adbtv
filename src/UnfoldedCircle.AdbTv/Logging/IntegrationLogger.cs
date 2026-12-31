@@ -158,4 +158,13 @@ internal static partial class IntegrationLogger
 
     [LoggerMessage(EventId = 56, Level = LogLevel.Warning, Message = "Failed to update the media information of {EntityId}.")]
     public static partial void FailedToUpdateMedia(this ILogger logger, Exception exception, string entityId);
+
+    [LoggerMessage(EventId = 57, Level = LogLevel.Warning, Message = "Seeking {EntityId} worked, but the check if it has loaded failed. The next poll reports the position.")]
+    public static partial void FailedToCheckLoading(this ILogger logger, Exception exception, string entityId);
+
+    [LoggerMessage(EventId = 58, Level = LogLevel.Information, Message = "{EntityId} allows seeking: {CanSeek}.")]
+    public static partial void SeekAccessChecked(this ILogger logger, string entityId, bool? canSeek);
+
+    [LoggerMessage(EventId = 59, Level = LogLevel.Warning, Message = "Failed to check if seeking is allowed on {EntityId}.")]
+    public static partial void FailedToCheckSeekAccess(this ILogger logger, Exception exception, string entityId);
 }

@@ -1,5 +1,6 @@
 package uc.adbtv;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 
@@ -7,6 +8,7 @@ import java.util.List;
  * Reads and controls the media session of an app when invoked with app_process. The shell has the permission for this,
  * but offers no command for the duration and for seeking.
  *
+ * access                   prints "allowed" or "denied", depending on whether this Android version lets the shell do this
  * duration PACKAGE         prints the duration in milliseconds (0 if unknown) and the title, separated by a tab
  * seek PACKAGE POSITION    seeks to the position in milliseconds and prints "ok"
  *
@@ -32,8 +34,12 @@ public final class MediaSession {
                     .invoke(context, "media_session");
             Method getActiveSessions = Class.forName("android.media.session.MediaSessionManager")
                     .getMethod("getActiveSessions", Class.forName("android.content.ComponentName"));
-            Class<?> controllerClass = Class.forName("android.media.session.MediaController");
+            if ("access".equals(args[0])) {
+                printAccess(getActiveSessions, manager);
+                System.exit(0);
+            }
 
+            Class<?> controllerClass = Class.forName("android.media.session.MediaController");
             for (Object controller : (List<?>) getActiveSessions.invoke(manager, (Object) null)) {
                 if (!args[1].equals(controllerClass.getMethod("getPackageName").invoke(controller))) {
                     continue;
@@ -66,5 +72,20 @@ public final class MediaSession {
 
         // Binder threads would keep the process alive.
         System.exit(0);
+    }
+
+    /** The permission is only checked here. Whoever gets the sessions may also read and control them. */
+    private static void printAccess(Method getActiveSessions, Object manager) throws ReflectiveOperationException {
+        try {
+            getActiveSessions.invoke(manager, (Object) null);
+            System.out.println("allowed");
+        } catch (InvocationTargetException e) {
+            // Anything else is no answer.
+            if (!(e.getCause() instanceof SecurityException)) {
+                throw e;
+            }
+            System.out.println("denied");
+        }
+        System.out.flush();
     }
 }

@@ -5,6 +5,7 @@ using System.Globalization;
 using Theodicean.SharpAdb.Services;
 
 using UnfoldedCircle.AdbTv.AdbTv;
+using UnfoldedCircle.AdbTv.Configuration;
 using UnfoldedCircle.AdbTv.Logging;
 using UnfoldedCircle.Models.Events;
 using UnfoldedCircle.Models.Shared;
@@ -27,6 +28,70 @@ internal sealed partial class AdbWebSocketHandler
     private const int MaxLoadingChecks = 30;
 
     private readonly ConcurrentDictionary<string, EntityMediaState> _entityMediaStates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Starting the helper takes about a second, the first time it is uploaded as well. The setup waits for it.</summary>
+    private static readonly TimeSpan SeekAccessTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>More than one device can be checked at the same time, and all are in one configuration.</summary>
+    private readonly SemaphoreSlim _seekAccessLock = new(1, 1);
+
+    /// <summary>Asks the device if it allows seeking, and saves the answer in its configuration.</summary>
+    private async Task<bool?> CheckSeekAccessAsync(string entityId, AdbTvClientHolder holder, CancellationToken cancellationToken)
+    {
+        if (!AppNamesHelper.IsAvailable)
+            return null;
+
+        bool? canSeek = null;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(SeekAccessTimeout);
+            canSeek = MediaSession.ParseAccess(await ExecuteHelperAsync(holder, "uc.adbtv.MediaSession access", timeout.Token));
+            _logger.SeekAccessChecked(entityId, canSeek);
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.FailedToCheckSeekAccess(e, entityId);
+        }
+
+        await _seekAccessLock.WaitAsync(cancellationToken);
+        try
+        {
+            var configuration = await _configurationService.GetConfigurationAsync(cancellationToken);
+            var index = configuration.Entities.FindIndex(x => x.EntityId.AsSpan().Equals(entityId.AsSpan().GetBaseIdentifier(), StringComparison.OrdinalIgnoreCase));
+            if (index >= 0 && configuration.Entities[index].CanSeek != canSeek)
+            {
+                // A new list, because the current one can be in use.
+                List<AdbConfigurationItem> entities = [.. configuration.Entities];
+                entities[index] = entities[index] with { CanSeek = canSeek };
+                await _configurationService.UpdateConfigurationAsync(configuration with { Entities = entities }, cancellationToken);
+            }
+        }
+        finally
+        {
+            _seekAccessLock.Release();
+        }
+
+        return canSeek;
+    }
+
+    /// <summary>
+    /// <see langword="false"/> only if the device doesn't allow it. Devices that were set up before this was stored are asked
+    /// here.
+    /// </summary>
+    private async ValueTask<bool> CanSeekAsync(string wsId, string entityId, EntityMediaState state, AdbTvClientHolder? holder, CancellationToken cancellationToken)
+    {
+        var canSeek = (await GetEntitiesAsync(wsId, cancellationToken))
+            ?.Find(x => x.EntityId.AsSpan().Equals(entityId.AsSpan().GetBaseIdentifier(), StringComparison.OrdinalIgnoreCase))
+            ?.CanSeek;
+        if (canSeek is null && holder is not null && !state.IsAccessChecked)
+        {
+            canSeek = await CheckSeekAccessAsync(entityId, holder, cancellationToken);
+            state.IsAccessChecked = true;
+        }
+
+        return canSeek is not false;
+    }
 
     private bool IsChoosingPosition(string entityId)
         => _entityMediaStates.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(entityId.AsSpan().GetBaseIdentifier(), out var state)
@@ -59,7 +124,7 @@ internal sealed partial class AdbWebSocketHandler
         bool forceEmit,
         CancellationToken cancellationToken)
     {
-        if (!AppNamesHelper.IsAvailable)
+        if (!AppNamesHelper.IsAvailable || !await CanSeekAsync(wsId, entityId, state, power is PowerState.On ? holder : null, cancellationToken))
             return;
 
         var checkDuration = false;
@@ -227,8 +292,18 @@ internal sealed partial class AdbWebSocketHandler
                 holder, string.Create(CultureInfo.InvariantCulture, $"uc.adbtv.MediaSession seek {packageName} {target * 1000L}"), cancellationToken);
             var isDone = output is not null && output.StartsWith("ok", StringComparison.Ordinal);
             state.SeekCompleted(isDone);
-            if (isDone)
+            if (!isDone)
+                return;
+
+            try
+            {
                 await ReportWhenLoadedAsync(socket, wsId, entityId, state, holder, choiceId, packageName, cancellationToken);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // The seek itself worked, so the position stays.
+                _logger.FailedToCheckLoading(e, entityId);
+            }
         }
         catch (OperationCanceledException)
         {

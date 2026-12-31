@@ -1653,12 +1653,14 @@ internal sealed partial class AdbWebSocketHandler(
 
     private async ValueTask<SetupDriverUserDataResult> GetSetupResultForClient(string wsId, string entityId, CancellationToken cancellationToken)
     {
-        if (await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken) is null)
+        if (await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken) is not { } holder)
         {
             _logger.DeviceNotOnlineDuringSetupResult(wsId, entityId);
             return SetupDriverUserDataResult.Error;
         }
 
+        // Before the Remote asks for the entities and their features.
+        await CheckSeekAccessAsync(entityId, holder, cancellationToken);
         _reportedPowerStates[entityId] = PowerState.On;
         return SetupDriverUserDataResult.Finalized;
     }
