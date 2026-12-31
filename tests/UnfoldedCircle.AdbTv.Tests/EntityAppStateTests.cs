@@ -59,6 +59,34 @@ public class EntityAppStateTests
     }
 
     [Test]
+    public async Task OnlySystemAppsThatCanStartAreFound()
+    {
+        var state = new EntityAppState();
+        state.SystemAppNames["com.android.tv.settings"] = "Settings";
+        state.SystemAppNames["com.example.inputs"] = "Inputs";
+        await Assert.That(state.FindSystemApp("Settings")).IsNull();
+
+        state.SetStartablePackages(["com.android.tv.settings"]);
+
+        await Assert.That(state.FindSystemApp("settings")).IsEqualTo(("com.android.tv.settings", "Settings"));
+        await Assert.That(state.FindSystemApp("Inputs")).IsNull();
+        await Assert.That(state.FindSystemApp("YouTube")).IsNull();
+    }
+
+    [Test]
+    public async Task EmptyAnswerKeepsStartablePackages()
+    {
+        var state = new EntityAppState();
+        await Assert.That(state.StartablePackages).IsNull();
+        state.SetStartablePackages([]);
+        await Assert.That(state.StartablePackages).IsNotNull();
+
+        state.SetStartablePackages(["com.android.tv.settings"]);
+        state.SetStartablePackages([]);
+        await Assert.That(state.CanStart("com.android.tv.settings")).IsTrue();
+    }
+
+    [Test]
     public async Task ForgetUncertainKeepsKnownNames()
     {
         var state = new EntityAppState { HomePackages = ["com.example.launcher"] };
