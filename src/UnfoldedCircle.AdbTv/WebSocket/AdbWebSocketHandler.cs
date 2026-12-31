@@ -3,10 +3,12 @@ using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 using Microsoft.Extensions.Options;
 
+using Theodicean.SharpAdb;
 using Theodicean.SharpAdb.Pairing;
 using Theodicean.SharpAdb.Services;
 
@@ -128,6 +130,19 @@ internal sealed partial class AdbWebSocketHandler(
 
     private static readonly SelectFailed SelectFailedResult = new();
 
+    /// <summary>State of a device that is being polled. Commands and background work must not create it, see <see cref="UpdateEntityGroupAsync"/>.</summary>
+    private EntityAppState? TryGetAppState(ReadOnlySpan<char> baseEntityId)
+        => _entityAppStates.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(baseEntityId, out var state) ? state : null;
+
+    private void RememberSelectedApp(string entityId, string displayName)
+    {
+        if (TryGetAppState(entityId.AsSpan().GetBaseIdentifier()) is not { } state)
+            return;
+
+        state.HoldActiveApp();
+        state.SetActiveApp(displayName, canStart: true);
+    }
+
     protected override async ValueTask<SelectCommandResult> OnSelectOptionCommandAsync(System.Net.WebSockets.WebSocket socket,
         SelectEntityCommandMsgData payload,
         string option,
@@ -135,15 +150,83 @@ internal sealed partial class AdbWebSocketHandler(
         CancellationTokenWrapper cancellationTokenWrapper,
         CancellationToken commandCancellationToken)
     {
-        var app = await ResolveAppIdentifierAsync(wsId, payload.MsgData.EntityId, option, commandCancellationToken);
+        if (option.Equals(EntityAppState.HomeScreenName, StringComparison.OrdinalIgnoreCase))
+            return await SelectHomeScreenAsync(wsId, payload.MsgData.EntityId, commandCancellationToken);
+
+        var app = FindSystemApp(payload.MsgData.EntityId, option)
+            ?? await ResolveAppIdentifierAsync(wsId, payload.MsgData.EntityId, option, commandCancellationToken);
         if (app is not null && await StartApp(wsId, payload.MsgData.EntityId, app.PackageName, cancellationTokenWrapper.RequestAborted))
         {
             var alternateLookup = _entityIdActiveAppMap.GetAlternateLookup<ReadOnlySpan<char>>();
             alternateLookup[payload.MsgData.EntityId.AsSpan().GetBaseIdentifier()] = app.DisplayName;
+            RememberSelectedApp(payload.MsgData.EntityId, app.DisplayName);
             return new SelectSucceeded(app.DisplayName);
         }
 
         return SelectFailedResult;
+    }
+
+    private async ValueTask<SelectCommandResult> SelectHomeScreenAsync(string wsId, string entityId, CancellationToken cancellationToken)
+    {
+        var holder = await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken);
+        if (holder is null)
+            return SelectFailedResult;
+
+        // While the device wakes up, a poll would report the app that was in front before.
+        var state = TryGetAppState(entityId.AsSpan().GetBaseIdentifier());
+        state?.HoldActiveApp();
+        if (!await GoToHomeScreenAsync(holder, wsId, entityId, cancellationToken))
+        {
+            state?.ReleaseActiveApp();
+            return SelectFailedResult;
+        }
+
+        _entityIdActiveAppMap.GetAlternateLookup<ReadOnlySpan<char>>()[entityId.AsSpan().GetBaseIdentifier()] = EntityAppState.HomeScreenName;
+        RememberSelectedApp(entityId, EntityAppState.HomeScreenName);
+        return new SelectSucceeded(EntityAppState.HomeScreenName);
+    }
+
+    private async ValueTask<bool> GoToHomeScreenAsync(AdbTvClientHolder holder, string wsId, string entityId, CancellationToken cancellationToken)
+    {
+        // The home key does not wake up every device: a sleeping Google TV Streamer ignores it. The wake-up key does, but it
+        // is acknowledged before the device is awake, so wait until it can handle the home key.
+        if (await GetPowerState(holder, cancellationToken) != PowerState.On)
+        {
+            await ExecuteCommandAsync(holder, AdbTvConstants.Wakeup, CommandType.KeyEvent, isPowerOn: true, isPowerOff: false, isToggle: false, cancellationToken);
+            if (await WaitUntilOnAsync(wsId, entityId, cancellationToken) is not { } awakeHolder)
+                return false;
+
+            holder = awakeHolder;
+        }
+
+        return await TrySendKeyEventAsync(holder, AdbTvConstants.Home, cancellationToken);
+    }
+
+    /// <summary>SendKeyEventAsync does not return the result of the command, so this sends the same command and checks it.</summary>
+    private async ValueTask<bool> TrySendKeyEventAsync(AdbTvClientHolder holder, string keyCode, CancellationToken cancellationToken)
+    {
+        var result = await holder.Connection.ExecuteAsync($"input keyevent {keyCode}", cancellationToken);
+        if (!result.IsSuccess)
+            _logger.KeyEventFailed(holder.ClientKey, keyCode, result.Stderr);
+
+        return result.IsSuccess;
+    }
+
+    /// <summary>
+    /// A system app is only listed while it is in front, see <see cref="EntityAppState.UpdateOptions"/>. It can still be
+    /// selected after that, as long as it can be started. Names are compared without case, like the names of the listed
+    /// apps in <see cref="ResolveAppIdentifierAsync"/>.
+    /// </summary>
+    private AppReference? FindSystemApp(string entityId, string option)
+    {
+        var baseEntityId = entityId.AsSpan().GetBaseIdentifier();
+        if (_entityIdAppsMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(baseEntityId, out var apps)
+            && apps.Contains(option, StringComparer.OrdinalIgnoreCase))
+            return null;
+
+        return TryGetAppState(baseEntityId)?.FindSystemApp(option) is { } app
+            ? new AppReference(app.Name, app.PackageName, app.Name)
+            : null;
     }
 
     private async ValueTask<bool> StartApp(string wsId, string entityId, string packageName, CancellationToken cancellationToken)
@@ -192,7 +275,7 @@ internal sealed partial class AdbWebSocketHandler(
             }
 
             // Preserve backwards compatibility with callers that send a raw package identifier.
-            if (LooksLikePackageName(value.Span))
+            if (AndroidOutputParser.LooksLikePackageName(value.Span))
             {
                 if (aliasesAlt.TryGetValue(value.Span, out knownApp))
                     return knownApp;
@@ -209,7 +292,7 @@ internal sealed partial class AdbWebSocketHandler(
                 return new AppReference(label.ToString(), packageFromDisplayName.ToString(), value.ToString());
             }
 
-            if (LooksLikePackageName(value.Span))
+            if (AndroidOutputParser.LooksLikePackageName(value.Span))
                 return new AppReference(value.ToString(), value.ToString(), value.ToString());
         }
 
@@ -241,26 +324,11 @@ internal sealed partial class AdbWebSocketHandler(
             return null;
 
         var packageName = value[(separatorIndex + 2)..^1].Trim();
-        if (!LooksLikePackageName(packageName))
+        if (!AndroidOutputParser.LooksLikePackageName(packageName))
             return null;
 
         labelEndIndex = separatorIndex;
         return packageName;
-    }
-
-    private static bool LooksLikePackageName(ReadOnlySpan<char> value)
-    {
-        return value.Contains('.') && OnlyValidChars(value);
-
-        static bool OnlyValidChars(ReadOnlySpan<char> value)
-        {
-            foreach (var c in value)
-            {
-                if (!char.IsLetterOrDigit(c) && c is not '.' and not '_')
-                    return false;
-            }
-            return true;
-        }
     }
 
     protected override async ValueTask<SelectCommandResult> OnSelectFirstLastCommandAsync(System.Net.WebSockets.WebSocket socket,
@@ -291,6 +359,7 @@ internal sealed partial class AdbWebSocketHandler(
         {
             var activeEntityAppAlternativeLookup = _entityIdActiveAppMap.GetAlternateLookup<ReadOnlySpan<char>>();
             activeEntityAppAlternativeLookup[baseIdentifier.Span] = resolvedApp.DisplayName;
+            RememberSelectedApp(payload.MsgData.EntityId, resolvedApp.DisplayName);
             return new SelectSucceeded(resolvedApp.DisplayName);
         }
 
@@ -300,6 +369,124 @@ internal sealed partial class AdbWebSocketHandler(
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _appFetchSemaphores = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Task> _appLabelResolutionTasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _appFetchLock = new();
+
+    // Installed apps change rarely, and listing the packages is one cheap command. Names are only resolved on a change.
+    // Counted in polls, so the load on the device follows the polling interval. At the default interval of five seconds a
+    // new app shows up within half a minute, and names that could not be read are tried again every five minutes.
+    private const int AppRefreshPolls = 6;
+    private const int AppLabelRetryPolls = 60;
+
+    private readonly ConcurrentDictionary<string, EntityAppState> _entityAppStates = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool IsResolvingAppLabels(string baseEntityId)
+        => _appLabelResolutionTasks.TryGetValue(baseEntityId, out var task) && !task.IsCompleted;
+
+    /// <summary>
+    /// Compares the packages on the device with the cached list, so apps that were installed or removed after the
+    /// first fetch show up without restarting the driver. On a change the names are resolved in the background, like after
+    /// the first fetch, so the poll does not wait for them. The cached list stays in place until then. Returns
+    /// <see langword="true"/> if that has been started. Only called from the polling loop.
+    /// </summary>
+    private async ValueTask<bool> RefreshAppsIfChangedAsync(
+        AdbTvClientHolder holder,
+        string wsId,
+        string baseEntityId,
+        EntityAppState state,
+        CancellationToken cancellationToken)
+    {
+        if (!_entityIdAppAliasesMap.TryGetValue(baseEntityId, out var aliases) || IsResolvingAppLabels(baseEntityId))
+            return false;
+
+        state.PollsSinceLabelAttempt++;
+        // The cached list outlives the state. After subscribing again the packages are asked for right away.
+        if (++state.PollsSinceRefresh < AppRefreshPolls && state.StartablePackages is not null)
+            return false;
+
+        state.PollsSinceRefresh = 0;
+        // Every device has a home screen, so an empty answer was an error. Ask again.
+        if (state.HomePackages is { Count: 0 })
+            state.HomePackages = null;
+
+        var retryLabels = state.PollsSinceLabelAttempt >= AppLabelRetryPolls;
+        if (retryLabels)
+        {
+            state.PollsSinceLabelAttempt = 0;
+            state.ForgetUncertain();
+        }
+
+        var packageNames = await GetAppPackagesAsync(holder, baseEntityId, cancellationToken);
+        // The package manager answers with nothing while it is still starting. That is far more likely than a device
+        // without any app, so the known list stays.
+        if (packageNames.Count == 0)
+            return false;
+
+        var known = aliases.Values.DistinctBy(static app => app.PackageName, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static app => app.PackageName, StringComparer.OrdinalIgnoreCase);
+        var changed = known.Count != packageNames.Count || !packageNames.TrueForAll(known.ContainsKey);
+        var unnamed = known.Values.Any(static app => app.DisplayName.Equals(app.PackageName, StringComparison.OrdinalIgnoreCase));
+        if (!changed && !(unnamed && retryLabels))
+            return false;
+
+        if (changed)
+        {
+            // A new app can be a home screen, too.
+            state.HomePackages = null;
+            _logger.AppListChanged(baseEntityId, known.Count, packageNames.Count);
+        }
+
+        state.PollsSinceLabelAttempt = 0;
+        _appLabelResolutionTasks[baseEntityId] = ResolveAppLabelsAsync(wsId, baseEntityId, packageNames, cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Name of the app in front, however it was started. Returns <see langword="null"/> if it is not known right now,
+    /// for example while the screen saver runs: the last known name stays then.
+    /// </summary>
+    private async ValueTask<(string Name, bool CanStart)?> GetActiveAppAsync(
+        AdbTvClientHolder holder,
+        string baseEntityId,
+        EntityAppState state,
+        CancellationToken cancellationToken)
+    {
+        // Until the names are resolved the list can hold package names, which are no use on the display.
+        if (state.HoldsActiveApp || IsResolvingAppLabels(baseEntityId))
+            return null;
+
+        var foreground = await holder.Connection.ExecuteAsync(AndroidOutputParser.ForegroundActivityCommand, cancellationToken);
+        if (AndroidOutputParser.ParseForegroundPackage(foreground.Stdout) is not { } packageName)
+            return null;
+
+        if (state.HomePackages is not { } homePackages)
+        {
+            var homeScreens = await holder.Connection.ExecuteAsync(AndroidOutputParser.HomeScreensCommand, cancellationToken);
+            state.HomePackages = homePackages = AndroidOutputParser.ParseHomePackages(homeScreens.Stdout);
+        }
+
+        if (homePackages.Contains(packageName))
+            return (EntityAppState.HomeScreenName, true);
+
+        if (_entityIdAppAliasesMap.TryGetValue(baseEntityId, out var aliases) && aliases.TryGetValue(packageName, out var app))
+            return (app.DisplayName, true);
+
+        // Settings, the store and other system apps are not part of the list, but they can be in front.
+        var canStart = state.CanStart(packageName);
+        if (state.SystemAppNames.TryGetValue(packageName, out var systemAppName))
+            return (systemAppName, canStart);
+
+        // A failed lookup is remembered as well, otherwise the helper would run on every poll.
+        var labels = await GetAppLabelsAsync(holder, [packageName], cancellationToken);
+        return (state.SystemAppNames[packageName] = labels?.GetValueOrDefault(packageName) ?? packageName, canStart);
+    }
+
+    private async Task<List<string>> GetAppPackagesAsync(AdbTvClientHolder holder, string baseEntityId, CancellationToken cancellationToken)
+    {
+        var result = await holder.Connection.ExecuteAsync(AndroidOutputParser.PackagesCommand, cancellationToken);
+        var (apps, startable) = AndroidOutputParser.ParsePackages(result.Stdout);
+        // Without a state, the next poll asks again.
+        TryGetAppState(baseEntityId)?.SetStartablePackages(startable);
+        return apps;
+    }
 
     private async ValueTask<bool> PopulateApps(string wsId, string entityId, CancellationToken cancellationToken)
     {
@@ -335,15 +522,8 @@ internal sealed partial class AdbWebSocketHandler(
 
                 // Publish package identifiers first so the source/options list is available as soon as
                 // pm returns. Friendly labels are resolved in the background and replace this list later.
-                var packageNames = new List<string>();
-                await foreach (string appIdentifier in adbClientHolder.Connection.ExecuteLinesAsync("pm list packages -3", cancellationToken))
-                {
-                    var packageName = appIdentifier.Replace("package:", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-                    if (LooksLikePackageName(packageName))
-                        packageNames.Add(packageName);
-                }
-
                 var baseEntityId = baseIdentifier.ToString();
+                var packageNames = await GetAppPackagesAsync(adbClientHolder, baseEntityId, cancellationToken);
                 SetAppsCache(baseEntityId,
                     packageNames.Select(static packageName => new AppReference(packageName, packageName, packageName)).ToList());
 
@@ -377,42 +557,21 @@ internal sealed partial class AdbWebSocketHandler(
             if (adbClientHolder is null)
                 return;
 
-            var helperCheck = await adbClientHolder.Connection.ExecuteAsync($"test -s {AppNamesHelper.RemotePath}", cancellationToken);
-            var helperAvailable = helperCheck.IsSuccess;
-            if (!helperAvailable)
+            var labelsByPackage = await GetAppLabelsAsync(adbClientHolder, packageNames, cancellationToken);
+            var baseEntityId = entityId.AsMemory().GetBaseIdentifier().ToString();
+            _entityIdAppAliasesMap.TryGetValue(baseEntityId, out var knownApps);
+            var appReferences = packageNames.ConvertAll(packageName =>
             {
-                var uploadCommand = $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {AppNamesHelper.RemotePath} && chmod 644 {AppNamesHelper.RemotePath}";
-                var uploadResult = await adbClientHolder.Connection.ExecuteAsync(uploadCommand, cancellationToken);
-                helperAvailable = uploadResult.IsSuccess;
-            }
+                if (labelsByPackage is not null && labelsByPackage.TryGetValue(packageName, out var label))
+                    return new AppReference(label, packageName, label);
 
-            if (!helperAvailable)
-                return;
+                // Without an answer, apps keep the name they had. New ones are listed with the package name.
+                return knownApps?.GetValueOrDefault(packageName) ?? new AppReference(packageName, packageName, packageName);
+            });
 
-            var labelsByPackage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var packageArguments = string.Join(' ', packageNames);
-            var helperCommand = $"app_process -cp {AppNamesHelper.RemotePath} /system/bin uc.adbtv.AppNames {packageArguments}";
-            await foreach (string appLine in adbClientHolder.Connection.ExecuteLinesAsync(helperCommand, cancellationToken))
-            {
-                var separatorIndex = appLine.IndexOf('\t');
-                if (separatorIndex <= 0)
-                    continue;
-
-                var packageName = appLine[..separatorIndex].Trim();
-                var label = appLine[(separatorIndex + 1)..].Trim();
-                if (LooksLikePackageName(packageName))
-                    labelsByPackage[packageName] = string.IsNullOrEmpty(label) ? packageName : label;
-            }
-
-            var appReferences = new List<AppReference>(packageNames.Count);
-            foreach (var packageName in packageNames)
-            {
-                var label = labelsByPackage.GetValueOrDefault(packageName, packageName);
-                var displayName = label.Equals(packageName, StringComparison.OrdinalIgnoreCase) ? packageName : label;
-                appReferences.Add(new AppReference(label, packageName, displayName));
-            }
-
-            SetAppsCache(entityId.AsMemory().GetBaseIdentifier().ToString(), appReferences);
+            // Setting the list again would send it to the Remote again.
+            if (knownApps is null || !knownApps.Values.ToHashSet().SetEquals(appReferences))
+                SetAppsCache(baseEntityId, appReferences);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -423,6 +582,59 @@ internal sealed partial class AdbWebSocketHandler(
             _logger.FailedToResolveAndroidApplicationLabels(e, entityId);
         }
     }
+
+    // The helper stays on the device, so checking once per connection is enough. The entry goes away with the connection.
+    private static readonly ConditionalWeakTable<AdbConnection, HelperState> HelperStates = new();
+
+    private sealed class HelperState
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public bool IsReady { get; set; }
+    }
+
+    /// <summary>
+    /// Runs the helper, uploads it before if needed. Returns the output, or <see langword="null"/> if the helper can't be
+    /// used. An empty output is a valid answer.
+    /// </summary>
+    private static async Task<string?> ExecuteHelperAsync(AdbTvClientHolder holder, string arguments, CancellationToken cancellationToken)
+    {
+        if (!AppNamesHelper.IsAvailable)
+            return null;
+
+        var path = AppNamesHelper.RemotePath;
+        var state = HelperStates.GetValue(holder.Connection, static _ => new HelperState());
+        await state.Semaphore.WaitAsync(cancellationToken);
+        try
+        {
+            if (!state.IsReady)
+            {
+                state.IsReady = (await holder.Connection.ExecuteAsync($"test -s {path}", cancellationToken)).IsSuccess
+                    || (await holder.Connection.ExecuteAsync(
+                        $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {path} && chmod 644 {path}", cancellationToken)).IsSuccess;
+            }
+
+            if (!state.IsReady)
+                return null;
+        }
+        finally
+        {
+            state.Semaphore.Release();
+        }
+
+        var result = await holder.Connection.ExecuteAsync($"app_process -cp {path} /system/bin {arguments}", cancellationToken);
+        if (result.IsSuccess)
+            return result.Stdout;
+
+        // app_process fails if the file is gone, for example after a factory reset. Look again before the next use.
+        state.IsReady = false;
+        return null;
+    }
+
+    /// <summary>Asks the device for the application names. Returns <see langword="null"/> if the helper can't be used.</summary>
+    private static async Task<Dictionary<string, string>?> GetAppLabelsAsync(AdbTvClientHolder holder, List<string> packageNames, CancellationToken cancellationToken)
+        => await ExecuteHelperAsync(holder, $"uc.adbtv.AppNames {string.Join(' ', packageNames)}", cancellationToken) is { } output
+            ? AndroidOutputParser.ParseAppLabels(output)
+            : null;
 
     private void SetAppsCache(string baseEntityId, List<AppReference> appReferences)
     {
@@ -476,11 +688,11 @@ internal sealed partial class AdbWebSocketHandler(
             return SelectFailedResult;
         }
 
-        if (!entityIdActiveAppMapAlternate.TryGetValue(baseIdentifier.Span, out var activeApp) ||
-            !apps.Contains(activeApp))
-            activeApp = apps[0];
+        int currentIndex = entityIdActiveAppMapAlternate.TryGetValue(baseIdentifier.Span, out var activeApp) ? apps.IndexOf(activeApp) : -1;
+        // The home screen and system apps are not in this list, and no app is active while the device is off. "Next" starts with the first app then, "previous" with the last one.
+        if (currentIndex < 0 && !next)
+            currentIndex = apps.Count;
 
-        int currentIndex = apps.IndexOf(activeApp);
         int nextIndex = next ? currentIndex + 1 : currentIndex - 1;
         if (cycle)
         {
@@ -503,6 +715,7 @@ internal sealed partial class AdbWebSocketHandler(
         if (resolvedApp is not null && await StartApp(wsId, payload.MsgData.EntityId, resolvedApp.PackageName, commandCancellationToken))
         {
             entityIdActiveAppMapAlternate[baseIdentifier.Span] = resolvedApp.DisplayName;
+            RememberSelectedApp(payload.MsgData.EntityId, resolvedApp.DisplayName);
             return new SelectSucceeded(resolvedApp.DisplayName);
         }
         return SelectFailedResult;
@@ -542,23 +755,32 @@ internal sealed partial class AdbWebSocketHandler(
         return result;
     }
 
+    /// <summary>
+    /// Returns <see langword="null"/> if the device is still not on after 20 attempts. Between them are 250 ms, and every
+    /// attempt also takes as long as the device needs to connect and to answer.
+    /// </summary>
+    private async ValueTask<AdbTvClientHolder?> WaitUntilOnAsync(string wsId, string entityId, CancellationToken cancellationToken)
+    {
+        // WOL/key-event acknowledgement precedes Android becoming fully Awake. Retry briefly
+        // so the next command is sent as soon as the device can handle it.
+        for (var attempt = 0; attempt < 20 && !cancellationToken.IsCancellationRequested; attempt++)
+        {
+            var holder = await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken);
+            if (holder is not null && await GetPowerState(holder, cancellationToken) == PowerState.On)
+                return holder;
+
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+        }
+
+        return null;
+    }
+
     private async Task PopulateAppsAfterPowerOnAsync(string wsId, string entityId, CancellationToken cancellationToken)
     {
         try
         {
-            // WOL/key-event acknowledgement precedes Android becoming fully Awake. Retry briefly
-            // so package enumeration starts as soon as PackageManager is usable.
-            for (var attempt = 0; attempt < 20 && !cancellationToken.IsCancellationRequested; attempt++)
-            {
-                var holder = await TryGetAdbTvClientHolderAsync(wsId, entityId, false, cancellationToken);
-                if (holder is not null && await GetPowerState(holder, cancellationToken) == PowerState.On)
-                {
-                    await PopulateApps(wsId, entityId, cancellationToken);
-                    return;
-                }
-
-                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
-            }
+            if (await WaitUntilOnAsync(wsId, entityId, cancellationToken) is not null)
+                await PopulateApps(wsId, entityId, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -660,6 +882,11 @@ internal sealed partial class AdbWebSocketHandler(
         bool isBackground,
         CancellationToken cancellationToken)
     {
+        // The only place that creates the state, and before anything is awaited: work that is still running after an
+        // unsubscribe keeps its reference, but does not bring the state back.
+        bool needsApps = subscribedEntities.Any(static e => e.EntityType is EntityType.MediaPlayer or EntityType.Select);
+        var appState = needsApps ? _entityAppStates.GetOrAdd(baseEntityId, static _ => new EntityAppState()) : null;
+
         var holder = await TryGetAdbTvClientHolderAsync(wsId, baseEntityId, isBackground, cancellationToken);
         PowerState power;
         if (holder is null)
@@ -697,19 +924,68 @@ internal sealed partial class AdbWebSocketHandler(
         // Fetch apps only when device is awake. Skips pm exec on Off / Dozing / Unknown — avoids any wake risk.
         List<string>? apps = null;
         bool appsChanged = false;
-        bool needsApps = subscribedEntities.Any(static e => e.EntityType is EntityType.MediaPlayer or EntityType.Select);
-        if (power == PowerState.On && needsApps && await PopulateApps(wsId, baseEntityId, cancellationToken))
+        bool labelResolutionStarted = false;
+        (string Name, bool CanStart)? activeApp = null;
+        if (appState is not null)
         {
-            var lookup = _entityIdAppsMap.GetAlternateLookup<ReadOnlySpan<char>>();
-            if (lookup.TryGetValue(baseEntityId.AsSpan(), out apps)
-                && apps.Count > 0
-                && (forceEmit
-                    || !_reportedApps.TryGetValue(baseEntityId, out var reportedApps)
-                    || !ReferenceEquals(reportedApps, apps)))
+            try
             {
-                appsChanged = true;
-                _reportedApps[baseEntityId] = apps;
+                if (power == PowerState.On && await PopulateApps(wsId, baseEntityId, cancellationToken))
+                {
+                    if (holder is not null)
+                        labelResolutionStarted = await RefreshAppsIfChangedAsync(holder, wsId, baseEntityId, appState, cancellationToken);
+
+                    var lookup = _entityIdAppsMap.GetAlternateLookup<ReadOnlySpan<char>>();
+                    if (lookup.TryGetValue(baseEntityId.AsSpan(), out apps)
+                        && apps.Count > 0
+                        && (forceEmit
+                            || !_reportedApps.TryGetValue(baseEntityId, out var reportedApps)
+                            || !ReferenceEquals(reportedApps, apps)))
+                    {
+                        appsChanged = true;
+                        _reportedApps[baseEntityId] = apps;
+                    }
+                }
+                else
+                {
+                    // Polls count while the device sleeps, too. The list is compared right after waking up then.
+                    appState.PollsSinceRefresh++;
+                }
+
+                if (subscribedEntities.Any(static e => e.EntityType is EntityType.Select))
+                {
+                    activeApp = power switch
+                    {
+                        PowerState.On when holder is not null => await GetActiveAppAsync(holder, baseEntityId, appState, cancellationToken),
+                        PowerState.Off => (EntityAppState.NoAppName, false),
+                        _ => null
+                    };
+                }
             }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The power state is known at this point and has to go out, whatever happens to the apps.
+                _logger.FailedToUpdateApps(e, baseEntityId);
+            }
+        }
+
+        bool activeAppChanged = false;
+        bool optionsChanged = false;
+        if (appState is not null && subscribedEntities.Any(static e => e.EntityType is EntityType.Select))
+        {
+            // Checked again, an option can have been selected while the device was asked.
+            if (activeApp is { } current && !appState.HoldsActiveApp)
+            {
+                activeAppChanged = !current.Name.Equals(appState.ActiveApp, StringComparison.Ordinal);
+                appState.SetActiveApp(current.Name, current.CanStart);
+                // "Next" and "previous" start from the app that is really in front.
+                _entityIdActiveAppMap[baseEntityId] = current.Name;
+            }
+
+            // The apps are not fetched while the device sleeps, the last known ones stay. Without any, right after a start
+            // of the driver, nothing is sent, so the list on the Remote is not replaced by one without apps.
+            if ((apps ?? _reportedApps.GetValueOrDefault(baseEntityId)) is { } knownApps)
+                optionsChanged = appState.UpdateOptions(knownApps) || forceEmit;
         }
 
         foreach (var sub in subscribedEntities)
@@ -727,14 +1003,14 @@ internal sealed partial class AdbWebSocketHandler(
                         wsId, cancellationToken);
                     break;
                 case EntityType.Select:
-                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, apps, powerChanged, appsChanged, cancellationToken);
+                    await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, power, appState, optionsChanged, activeAppChanged, powerChanged, cancellationToken);
                     break;
             }
         }
 
-        // If package identifiers were just emitted, push the friendly-name replacement as soon as
-        // PackageManager resolution completes. Do not wait for the next polling interval.
-        if (appsChanged
+        // If package identifiers were just emitted or the installed apps changed, push the friendly-name replacement as
+        // soon as PackageManager resolution completes. Do not wait for the next polling interval.
+        if ((appsChanged || labelResolutionStarted)
             && apps is { Count: > 0 }
             && _appLabelResolutionTasks.TryGetValue(baseEntityId, out var labelResolutionTask))
         {
@@ -768,7 +1044,12 @@ internal sealed partial class AdbWebSocketHandler(
                 || ReferenceEquals(initialApps, resolvedApps))
                 return;
 
+            // Unsubscribed in the meantime.
+            if (TryGetAppState(baseEntityId) is not { } state)
+                return;
+
             _reportedApps[baseEntityId] = resolvedApps;
+            var optionsChanged = state.UpdateOptions(resolvedApps);
             foreach (var sub in subscribedEntities)
             {
                 switch (sub.EntityType)
@@ -777,7 +1058,7 @@ internal sealed partial class AdbWebSocketHandler(
                         await EmitMediaPlayerDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, resolvedApps, false, true, cancellationToken);
                         break;
                     case EntityType.Select:
-                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, resolvedApps, false, true, cancellationToken);
+                        await EmitSelectDeltaAsync(socket, wsId, sub.EntityId, PowerState.On, state, optionsChanged, false, false, cancellationToken);
                         break;
                 }
             }
@@ -821,18 +1102,26 @@ internal sealed partial class AdbWebSocketHandler(
         string wsId,
         string entityId,
         PowerState power,
-        List<string>? apps,
+        EntityAppState? appState,
+        bool optionsChanged,
+        bool activeAppChanged,
         bool powerChanged,
-        bool appsChanged,
         CancellationToken cancellationToken)
     {
-        if (!powerChanged && !appsChanged)
+        // Read here and not earlier: the update on subscribe, a poll and the lookup of the names can overlap, and the one that
+        // sends last must not send older options.
+        var selectOptions = optionsChanged ? appState?.Options : null;
+        var currentOption = appState?.ActiveApp;
+        if (!powerChanged && selectOptions is null && (!activeAppChanged || currentOption is null))
             return Task.CompletedTask;
 
         var attrs = new SelectStateChangedEventMessageDataAttributes
         {
             State = powerChanged ? MapSelect(power) : null,
-            Options = appsChanged && apps is { Count: > 0 } ? [.. apps] : null
+            // The attribute is part of every message, even if it is null, and null clears it on the Remote. So it is always
+            // set, not only on a change.
+            CurrentOption = currentOption,
+            Options = selectOptions
         };
 
         return SendMessageAsync(socket,
@@ -1017,6 +1306,7 @@ internal sealed partial class AdbWebSocketHandler(
                 var baseId = msgDataEntityId.AsSpan().GetBaseIdentifier();
                 _reportedPowerStates.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
                 _reportedApps.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
+                _entityAppStates.GetAlternateLookup<ReadOnlySpan<char>>().TryRemove(baseId, out _);
 
                 if (await TryGetAdbTvClientKeyAsync(wsId, msgDataEntityId, cancellationTokenWrapper.ApplicationStopping) is { } adbClientKey)
                     clientKeys.Add(adbClientKey);
@@ -1028,6 +1318,7 @@ internal sealed partial class AdbWebSocketHandler(
             cancellationTokenWrapper.RemoveAllSubscribedEntities();
             _reportedPowerStates.Clear();
             _reportedApps.Clear();
+            _entityAppStates.Clear();
         }
 
         await TryDisconnectAdbClientsAsync(clientKeys, cancellationTokenWrapper.ApplicationStopping);
@@ -1049,6 +1340,7 @@ internal sealed partial class AdbWebSocketHandler(
                 continue;
 
             var apps = _reportedApps.TryGetValue(entityId, out var reportedApps) && reportedApps.Count > 0 ? reportedApps : null;
+            _entityAppStates.TryGetValue(entityId, out var appState);
 
             yield return new RemoteEntityStateChanged
             {
@@ -1064,7 +1356,8 @@ internal sealed partial class AdbWebSocketHandler(
                 Attributes = new SelectStateChangedEventMessageDataAttributes
                 {
                     State = MapSelect(power),
-                    Options = apps is null ? null : [.. apps]
+                    CurrentOption = appState?.ActiveApp,
+                    Options = appState?.Options
                 }
             };
 

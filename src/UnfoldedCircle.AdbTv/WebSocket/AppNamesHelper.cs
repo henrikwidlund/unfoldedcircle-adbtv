@@ -10,6 +10,9 @@ internal static class AppNamesHelper
     // Base64 representation cached; the temporary byte[] used while loading is not retained.
     private static readonly Lazy<HelperData> Data = new(LoadHelperData);
 
+    /// <summary>Not available in a build without the generated helper.</summary>
+    internal static bool IsAvailable { get; } = typeof(AppNamesHelper).Assembly.GetManifestResourceInfo(ResourceName) is not null;
+
     internal static string RemotePath => Data.Value.HelperRemotePath;
     internal static string DexBase64 => Data.Value.HelperDexBase64;
 
