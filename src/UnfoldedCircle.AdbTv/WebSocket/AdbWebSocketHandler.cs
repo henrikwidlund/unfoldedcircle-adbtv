@@ -213,8 +213,9 @@ internal sealed partial class AdbWebSocketHandler(
     }
 
     /// <summary>
-    /// A system app is only an option while it is in front, see <see cref="EntityAppState.UpdateOptions"/>. Names are
-    /// compared without case, like the names of the listed apps in <see cref="ResolveAppIdentifierAsync"/>.
+    /// A system app is only listed while it is in front, see <see cref="EntityAppState.UpdateOptions"/>. It can still be
+    /// selected after that, as long as it can be started. Names are compared without case, like the names of the listed
+    /// apps in <see cref="ResolveAppIdentifierAsync"/>.
     /// </summary>
     private AppReference? FindSystemApp(string entityId, string option)
     {
@@ -223,16 +224,9 @@ internal sealed partial class AdbWebSocketHandler(
             && apps.Contains(option, StringComparer.OrdinalIgnoreCase))
             return null;
 
-        if (TryGetAppState(baseEntityId) is not { } state)
-            return null;
-
-        foreach (var (packageName, name) in state.SystemAppNames)
-        {
-            if (name.Equals(option, StringComparison.OrdinalIgnoreCase))
-                return new AppReference(name, packageName, name);
-        }
-
-        return null;
+        return TryGetAppState(baseEntityId)?.FindSystemApp(option) is { } app
+            ? new AppReference(app.Name, app.PackageName, app.Name)
+            : null;
     }
 
     private async ValueTask<bool> StartApp(string wsId, string entityId, string packageName, CancellationToken cancellationToken)
@@ -404,7 +398,8 @@ internal sealed partial class AdbWebSocketHandler(
             return false;
 
         state.PollsSinceLabelAttempt++;
-        if (++state.PollsSinceRefresh < AppRefreshPolls)
+        // The cached list outlives the state. After subscribing again the packages are asked for right away.
+        if (++state.PollsSinceRefresh < AppRefreshPolls && state.StartablePackages is not null)
             return false;
 
         state.PollsSinceRefresh = 0;
@@ -475,7 +470,7 @@ internal sealed partial class AdbWebSocketHandler(
             return (app.DisplayName, true);
 
         // Settings, the store and other system apps are not part of the list, but they can be in front.
-        var canStart = _startablePackages.TryGetValue(baseEntityId, out var startable) && startable.Contains(packageName);
+        var canStart = state.CanStart(packageName);
         if (state.SystemAppNames.TryGetValue(packageName, out var systemAppName))
             return (systemAppName, canStart);
 
@@ -488,16 +483,12 @@ internal sealed partial class AdbWebSocketHandler(
         => AndroidOutputParser.ParseForegroundPackage(
             (await holder.Connection.ExecuteAsync(AndroidOutputParser.ForegroundActivityCommand, cancellationToken)).Stdout);
 
-    /// <summary>All packages with an entry in a launcher, by device. Tells if a system app in front can be started.</summary>
-    private readonly ConcurrentDictionary<string, HashSet<string>> _startablePackages = new(StringComparer.OrdinalIgnoreCase);
-
     private async Task<List<string>> GetAppPackagesAsync(AdbTvClientHolder holder, string baseEntityId, CancellationToken cancellationToken)
     {
         var result = await holder.Connection.ExecuteAsync(AndroidOutputParser.PackagesCommand, cancellationToken);
         var (apps, startable) = AndroidOutputParser.ParsePackages(result.Stdout);
-        if (startable.Count > 0)
-            _startablePackages[baseEntityId] = startable;
-
+        // Without a state, the next poll asks again.
+        TryGetAppState(baseEntityId)?.SetStartablePackages(startable);
         return apps;
     }
 

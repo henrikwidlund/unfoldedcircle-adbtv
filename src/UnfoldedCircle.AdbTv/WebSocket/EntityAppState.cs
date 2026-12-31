@@ -47,6 +47,12 @@ internal sealed class EntityAppState
 
     public HashSet<string>? HomePackages { get; set; }
 
+    /// <summary>
+    /// All packages with an entry in a launcher. Empty if the device could not tell, <see langword="null"/> until it has been
+    /// asked.
+    /// </summary>
+    public HashSet<string>? StartablePackages { get; private set; }
+
     /// <summary>Names by package. If the lookup failed, the name is the package name.</summary>
     public ConcurrentDictionary<string, string> SystemAppNames { get; } = new(StringComparer.Ordinal);
 
@@ -59,6 +65,30 @@ internal sealed class EntityAppState
             ActiveApp = name;
             _activeAppCanStart = canStart;
         }
+    }
+
+    /// <summary>Every device has apps that can be started, so an empty answer does not replace a known one.</summary>
+    public void SetStartablePackages(HashSet<string> packages)
+    {
+        if (packages.Count > 0 || StartablePackages is null)
+            StartablePackages = packages;
+    }
+
+    public bool CanStart(string packageName) => StartablePackages?.Contains(packageName) is true;
+
+    /// <summary>
+    /// Finds a system app that has been in front before by its name, ignoring case. Apps that can't be started, such as an
+    /// HDMI input or the screen saver, are left out.
+    /// </summary>
+    public (string PackageName, string Name)? FindSystemApp(string option)
+    {
+        foreach (var (packageName, name) in SystemAppNames)
+        {
+            if (name.Equals(option, StringComparison.OrdinalIgnoreCase) && CanStart(packageName))
+                return (packageName, name);
+        }
+
+        return null;
     }
 
     public void HoldActiveApp() => _selectedTimestamp = Stopwatch.GetTimestamp();
