@@ -4,15 +4,15 @@
     "net11.0": {
       "TUnit": {
         "type": "Direct",
-        "requested": "[1.92.1, )",
-        "resolved": "1.92.1",
-        "contentHash": "EV6Cuf3GfzZrqO9gfDGD7o1g6zjUG/XG9+tzI/xcReATYLZXGRR83d6Ur9sXbqUU5Vvm0isoBwh5PHbd76ZI6Q==",
+        "requested": "[1.95.4, )",
+        "resolved": "1.95.4",
+        "contentHash": "uiCf53ROPCWGhJFILh/KcG8SzMEsRiJ9fj0sHEwS2/AMi3eb2FvrkD1NsAALHMOQEcO5iqXNJ2gLBYLIIu0/QQ==",
         "dependencies": {
           "Microsoft.Testing.Extensions.CodeCoverage": "18.12.0",
           "Microsoft.Testing.Extensions.Telemetry": "2.5.3",
           "Microsoft.Testing.Extensions.TrxReport": "2.5.3",
-          "TUnit.Assertions": "1.92.1",
-          "TUnit.Engine": "1.92.1"
+          "TUnit.Assertions": "1.95.4",
+          "TUnit.Engine": "1.95.4"
         }
       },
       "BouncyCastle.Cryptography": {
@@ -155,23 +155,23 @@
       },
       "TUnit.Assertions": {
         "type": "Transitive",
-        "resolved": "1.92.1",
-        "contentHash": "0RT9HACmlAzmfF0HuY7btVwnB4fYHR70+SgO/avt5Fkw1fUi5dpu/LSQNrCTveOZ0l7Jc1w0gX0GqaZ3dx0xRg=="
+        "resolved": "1.95.4",
+        "contentHash": "Z30oLaTDNCha0/zzWhvcqLDy2slSZ9wvPfNQoS+Qhem14HaraBdCXoQgYHlTgLpk+cXJ3fQDp8QyRtFTW1XVNg=="
       },
       "TUnit.Core": {
         "type": "Transitive",
-        "resolved": "1.92.1",
-        "contentHash": "KeglDWQ2nhkEgf3mmdKOlJw/nzsN+RPJgy2twphV+u45PPHhlC0kBUiri50bFBIUuMfDfPN/UQJx9YlwfJ3ClQ=="
+        "resolved": "1.95.4",
+        "contentHash": "sfaBXC5vUtBAFArHTUqgnlaY9Y7k7sxfgLyYRZdz4fIR32PcQhwcc4MA20xOZXV8No+SX7WyqepeFC3AAQqFlA=="
       },
       "TUnit.Engine": {
         "type": "Transitive",
-        "resolved": "1.92.1",
-        "contentHash": "jGwC3ND4O7BSg53XkAYxOrC09THiJGzRAV7N6Dr3zrbfU/5EpqPPEfiGY4AkV4jK7VY6ESABWISvzKWpr8bkig==",
+        "resolved": "1.95.4",
+        "contentHash": "JtOYDNStp02AknDsl8+L+u9mAjfh1dS0957Xlb1150dyCExeRbX5sT4d+s+xMd8DltxaM3ysUFaqvs+k6hZqsQ==",
         "dependencies": {
           "Microsoft.Testing.Extensions.TrxReport.Abstractions": "2.5.3",
           "Microsoft.Testing.Platform": "2.5.3",
           "Microsoft.Testing.Platform.MSBuild": "2.5.3",
-          "TUnit.Core": "1.92.1"
+          "TUnit.Core": "1.95.4"
         }
       },
       "driver": {
